@@ -1733,6 +1733,11 @@ def main():
     signal.signal(signal.SIGTERM, _interrupt)
     signal.signal(signal.SIGINT, _interrupt)
     try:
+        # The desktop supervisor owns this process. If it dies unexpectedly,
+        # close the server and its native engine instead of leaving them behind.
+        if owner := os.environ.get("SPLASH_DESKTOP_SUPERVISOR_PID"):
+            from desktop.lifeline import start as start_desktop_lifeline
+            start_desktop_lifeline(int(owner))
         # The launcher blocks both across its exec: one sent while this module
         # imported arrives here and ends the startup cleanly.
         signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM))

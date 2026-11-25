@@ -1,5 +1,13 @@
 # splash-24gb
 
+This repository also includes a macOS **Splash** desktop app adapted to this
+1.4 community runtime. It starts and unloads local models through the app,
+with a sampled model-process memory guard and a visible switch for
+cache-aware routing. The desktop interface is derived from the official
+Splash 1.7.0 source; the runtime remains this 1.4-based community fork.
+See [desktop setup and build notes](desktop/README.md) for the scope,
+settings, provenance, and limitations.
+
 **A fork of [Splash](https://github.com/incoai/splash) that makes Qwen3.8-Flash-Next decode
 faster on a 24 GB Mac: about 30 → 49 tok/s on a MacBook Air.**
 
