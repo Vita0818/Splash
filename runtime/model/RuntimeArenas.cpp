@@ -5,6 +5,44 @@
 
 namespace splash::model {
 
+namespace {
+
+// A Flash-Next layer runs either GDN or indexed attention. The draft
+// context runs after the target layers and reads their dedicated captures.
+// Only the temporaries internal to these phases share storage.
+enum PrefillScratchPhase : uint8_t { Always, Gdn, Attention, Draft, PhaseCount };
+
+PrefillScratchPhase scratchPhase(PrefillTensor tensor) noexcept {
+  switch (tensor) {
+  case PrefillTensor::GdnPacked:
+  case PrefillTensor::GdnQueries:
+  case PrefillTensor::GdnKeys:
+  case PrefillTensor::GdnValues:
+  case PrefillTensor::GdnDecay:
+  case PrefillTensor::GdnBeta:
+  case PrefillTensor::Recurrent:
+  case PrefillTensor::GdnHidden:
+    return Gdn;
+  case PrefillTensor::FullPacked:
+  case PrefillTensor::FullQueries:
+  case PrefillTensor::FullAttention:
+  case PrefillTensor::AttentionPartials:
+  case PrefillTensor::AttentionStatistics:
+  case PrefillTensor::AttentionHidden:
+  case PrefillTensor::ChunkKeys:
+  case PrefillTensor::ChunkValues:
+    return Attention;
+  case PrefillTensor::ContextProjected:
+  case PrefillTensor::ContextHidden:
+  case PrefillTensor::ContextKv:
+    return Draft;
+  default:
+    return Always;
+  }
+}
+
+} // namespace
+
 std::array<uint64_t, prefillTensorCount>
 prefillTensorBytes(const RuntimeGeometry &geometry,
                    const ops::ExecutionPlans &operators) {
@@ -140,13 +178,25 @@ prefillTensorBytes(const RuntimeGeometry &geometry,
   return result;
 }
 
-uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
-                          const ops::ExecutionPlans &operators) {
-  uint64_t bytes = 0;
-  for (uint64_t value : prefillTensorBytes(geometry, operators)) {
-    bytes = checkedAdd(bytes, alignUp(value), "prefill arena");
+PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  PrefillArenaLayout layout{.sizes = prefillTensorBytes(geometry, operators)};
+  const bool reuse = geometry.target.prunedExperts && geometry.target.hasIndexer();
+  std::array<uint64_t, PhaseCount> used{};
+  for (uint32_t index = 0; index < layout.sizes.size(); ++index) {
+    const auto phase = reuse ? scratchPhase(static_cast<PrefillTensor>(index)) : Always;
+    layout.offsets[index] = used[phase];
+    used[phase] = checkedAdd(used[phase], alignUp(layout.sizes[index]), "prefill arena");
   }
-  return bytes;
+  const uint64_t shared = std::max({used[Gdn], used[Attention], used[Draft]});
+  layout.bytes = checkedAdd(used[Always], shared, "prefill arena");
+  if (shared)
+    for (uint32_t index = 0; index < layout.offsets.size(); ++index)
+      if (scratchPhase(static_cast<PrefillTensor>(index)) != Always) layout.offsets[index] += used[Always];
+  return layout;
+}
+
+uint64_t prefillArenaBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  return prefillArenaLayout(geometry, operators).bytes;
 }
 
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,

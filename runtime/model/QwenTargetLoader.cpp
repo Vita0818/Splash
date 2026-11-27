@@ -64,8 +64,10 @@ MoeExperts openMoeExperts(metal::MetalBackend &backend, const QwenTargetFiles &f
           result.resident = residentExpertSlots(backend, target.experts);
           return result;
         }
+        StreamedBlocks streamed = loader.streamedExperts();
+        streamed.allowArenaReuse = target.prunedExperts;
         result.store = std::make_shared<ExpertStore>(
-            backend, loader.streamedExperts(),
+            backend, std::move(streamed),
             ops::MoeShape{target.hiddenSize, target.experts, target.expertsPerToken, target.expertIntermediateSize},
             loader.expertStoreOptions());
         return result;

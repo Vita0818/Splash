@@ -596,6 +596,56 @@ int streamedLoneBlockSize(MetalBackend &backend, const MoeShape &shape, const st
   return failures;
 }
 
+void streamedSharedLayouts(MetalBackend &backend, const std::filesystem::path &directory) {
+  const MoeShape shape = kShapes[0];
+  const Model first = makeModel(backend, shape, Q4K, true), second = makeModel(backend, shape, Q80, true);
+  ExpertFile firstFile(first, directory / "shared-first.bin"), secondFile(second, directory / "shared-second.bin");
+  StreamedBlocks blocks = firstFile.blocks;
+  blocks.blocks[1] = secondFile.blocks.blocks.front();
+  blocks.checks.push_back(secondFile.blocks.checks.front());
+  const uint64_t dedicated = ExpertStore::minimumBytes(blocks, shape);
+  blocks.allowArenaReuse = true;
+  const uint64_t compact = ExpertStore::minimumBytes(blocks, shape);
+  require(compact < dedicated, "reusing mixed expert arenas did not lower the memory floor");
+  {
+    ExpertStore store(backend, blocks, shape, {.memoryBytes = dedicated, .readers = readers()});
+    require(store.stats().sharedArenaBytes == 0 && store.stats().resident == 2 * shape.experts,
+            "permanently resident layouts stopped using dedicated arenas despite sufficient memory");
+  }
+  ExpertStore store(backend, blocks, shape, {.memoryBytes = compact, .readers = readers()});
+  const ExpertStoreStats stats = store.stats();
+  require(stats.sharedArenaBytes == std::max(arenaBytes(first, shape.experts), arenaBytes(second, shape.experts)) &&
+              stats.arenaBytes == stats.sharedArenaBytes && stats.slots == shape.experts && !stats.resident,
+          "shared layout memory or slot accounting does not describe one arena");
+  std::array<BlockMoeWeights, 2> weights{first.weights, second.weights};
+  for (uint32_t block = 0; block < weights.size(); ++block) store.bind(block, weights[block]);
+  const MoePlan prefill = prefillPlan(shape, kMaximumRows);
+  const MoePlan decode = MoE::decodePlan(shape, 1, MoeConfig{});
+  std::array<Buffers, 2> buffers;
+  for (Buffers &buffer : buffers) freshRows(backend, buffer, shape);
+  const auto wantFirst = runWeights(backend, first.weights, buffers[0], prefill);
+  const auto wantSecond = runWeights(backend, second.weights, buffers[1], decode);
+  // A single graph switches format between layers while using the same Metal
+  // allocation. Check the evicted table too, which resident-first decode reads.
+  CommandGraph graph;
+  MoE::add(graph, buffers[0].moe, weights[0], prefill);
+  MoE::add(graph, buffers[1].moe, weights[1], decode);
+  static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  const auto firstRows = std::span(static_cast<const uint16_t *>(buffers[0].moe.output.contents()), wantFirst.size());
+  const auto secondRows = std::span(static_cast<const uint16_t *>(buffers[1].moe.output.contents()), wantSecond.size());
+  require(std::ranges::equal(firstRows, wantFirst) && std::ranges::equal(secondRows, wantSecond),
+          "switching mixed expert formats changed prefill or decode output");
+  const auto slots = std::span(static_cast<const uint32_t *>(weights[0].slotTable.contents()), shape.experts);
+  require(std::ranges::all_of(slots, [](uint32_t slot) { return slot == UINT32_MAX; }),
+          "the previous layout retained stale slots after its arena was reused");
+  require(runWeights(backend, weights[0], buffers[0], prefill) == wantFirst,
+          "a previously evicted layout did not reload correctly");
+  store.release();
+  require(store.restore(splash::test::admitAll) &&
+              runWeights(backend, weights[1], buffers[1], decode) == wantSecond,
+          "release and restore did not restore the shared arena correctly");
+}
+
 // Long prefill chunks load in rounds through half the staging each, the
 // readers reading the next round's experts ahead into the other half while
 // the GPU repacks, and after the last round the next block's: an arena of
@@ -882,6 +932,7 @@ int main(int argc, const char *argv[]) {
     try {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
+      streamedSharedLayouts(backend, directory.path());
       int failures = 0;
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,

@@ -213,6 +213,13 @@ constexpr Tensor moeScratchTensor(size_t field) noexcept {
 [[nodiscard]] std::array<uint64_t, prefillTensorCount>
 prefillTensorBytes(const RuntimeGeometry &geometry,
                    const ops::ExecutionPlans &operators);
+struct PrefillArenaLayout final {
+  std::array<uint64_t, prefillTensorCount> sizes{};
+  std::array<uint64_t, prefillTensorCount> offsets{};
+  uint64_t bytes = 0;
+};
+[[nodiscard]] PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry,
+                                                     const ops::ExecutionPlans &operators);
 [[nodiscard]] uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
                                          const ops::ExecutionPlans &operators);
 // The arena's and the target's own prefill scratch (qwenTargetScratchBytes).
@@ -225,26 +232,23 @@ class PrefillArena final {
 public:
   PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
                 const ops::ExecutionPlans &operators)
-      : bytes_(prefillArenaBytes(geometry, operators)), chunks_(geometry.prefillChunks) {
-    const auto sizes = prefillTensorBytes(geometry, operators);
+      : chunks_(geometry.prefillChunks) {
+    const PrefillArenaLayout layout = prefillArenaLayout(geometry, operators);
+    bytes_ = layout.bytes;
     base_ = backend.allocateBuffer(bytes_, metal::BufferStorage::Shared,
                                    "qwen-shared-prefill");
-    uint64_t cursor = 0;
-    for (uint32_t index = 0; index < sizes.size(); ++index) {
-      if (sizes[index]) {
-        tensors_[index] = backend.view(base_, cursor, sizes[index]);
-        if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(index))) {
-          const uint64_t chunkBytes = sizes[index] / chunks_;
-          for (uint32_t chunk = 0; chunk < chunks_; ++chunk)
-            chunkViews_[index].push_back(backend.view(base_, cursor + chunk * chunkBytes, chunkBytes));
-        }
+    for (uint32_t index = 0; index < layout.sizes.size(); ++index) {
+      if (!layout.sizes[index]) continue;
+      const uint64_t offset = layout.offsets[index];
+      tensors_[index] = backend.view(base_, offset, layout.sizes[index]);
+      if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(index))) {
+        const uint64_t chunkBytes = layout.sizes[index] / chunks_;
+        for (uint32_t chunk = 0; chunk < chunks_; ++chunk)
+          chunkViews_[index].push_back(backend.view(base_, offset + chunk * chunkBytes, chunkBytes));
       }
-      cursor += alignUp(sizes[index]);
     }
     if (const metal::MetalBuffer cell = get(PrefillTensor::GroupCell))
       groupCell_ = gdnCellBuffers(backend, cell, geometry.target.stateLayout);
-    if (cursor != bytes_)
-      throw std::logic_error("prefill arena mismatch");
     auto *target = static_cast<float *>(
         get(PrefillTensor::TargetInverseFrequencies).contents());
     auto *draft = static_cast<float *>(

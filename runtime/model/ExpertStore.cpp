@@ -216,19 +216,15 @@ struct Places final {
   [[nodiscard]] uint64_t bytes() const noexcept { return base[2] + uint64_t{count} * width[2]; }
 };
 
-// What a store's blocks alone decide (the store and ExpertStore::
-// fixedBytes): each block's layout, the layouts and their blocks, and the
-// native bytes of each projection of a place, the most of a streamed
-// layout's expert (of any layout's when none streams: the staging then only
-// reads the sizes of one block, Impl::fill).
+// The blocks of each expert layout, and the layouts that share an arena.
 struct Geometry final {
   std::vector<uint32_t> layoutOf;
   std::vector<ExpertLayout> layouts;
   std::vector<uint32_t> blocks;
-  std::array<uint64_t, 3> nativeBytes{};
+  std::vector<bool> shared;
 
-  // A layout of several blocks streams; one of one block holds every expert.
-  [[nodiscard]] bool streams(uint32_t layout) const noexcept { return blocks[layout] > 1; }
+  // One block with a dedicated arena can keep all its experts loaded.
+  [[nodiscard]] bool streams(uint32_t layout) const noexcept { return blocks[layout] > 1 || shared[layout]; }
 };
 
 Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
@@ -245,19 +241,23 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
     ++g.blocks[index];
     g.layoutOf.push_back(index);
   }
-  const bool streaming = std::ranges::any_of(g.blocks, [](uint32_t blocks) { return blocks > 1; });
-  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout)
-    if (g.streams(layout) || !streaming)
-      for (size_t z = 0; z < 3; ++z)
-        g.nativeBytes[z] = std::max(g.nativeBytes[z], g.layouts[layout][z].nativeBytes());
+  g.shared.resize(g.layouts.size());
   return g;
 }
 
 // The staging: the experts of a block a decode cycle's rows may route, and
 // at least two places, of which a round of a load that is not a decode
-// step's stages one half.
+// step's stages one half. Each place fits the largest projection that can
+// stream. With fully resident experts it only serves the initial fill.
 Places stagingOf(const Geometry &g, ops::MoeShape shape) {
-  return {g.nativeBytes,
+  const bool streaming = std::ranges::any_of(g.blocks, [](uint32_t count) { return count > 1; }) ||
+                         std::ranges::any_of(g.shared, [](bool shared) { return shared; });
+  std::array<uint64_t, 3> nativeBytes{};
+  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout)
+    if (g.streams(layout) || !streaming)
+      for (size_t z = 0; z < 3; ++z)
+        nativeBytes[z] = std::max(nativeBytes[z], g.layouts[layout][z].nativeBytes());
+  return {nativeBytes,
           static_cast<uint32_t>(std::max<uint64_t>(
               2, std::min<uint64_t>(shape.experts, uint64_t{kCycleRows} * shape.expertsPerToken)))};
 }
@@ -269,14 +269,42 @@ uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
          uint64_t{shape.experts} * (sizeof(uint32_t) + 3 * sizeof(uint64_t)) + 4 * sizeof(uint32_t) + prediction;
 }
 
-// The smallest store (ExpertStore::minimumBytes): its fixed bytes and an
-// arena of each layout of a block's experts, which for a layout of one block
-// are all of its experts.
+// A load can route every expert of its layer, even with a shared arena.
 uint64_t minimumBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
   uint64_t bytes = fixedBytesOf(g, blocks, shape);
-  for (const ExpertLayout &layout : g.layouts)
-    bytes += arenaBytes(layout, shape.experts);
-  return bytes;
+  uint64_t shared = 0;
+  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout) {
+    const uint64_t oneLayer = arenaBytes(g.layouts[layout], shape.experts);
+    if (g.shared[layout]) shared = std::max(shared, oneLayer);
+    else bytes += oneLayer;
+  }
+  return bytes + shared;
+}
+
+// Keep dedicated caches whenever they fit. Otherwise share the least
+// common layouts first so the common formats can still retain experts
+// across layers and tokens. A zero budget asks for the smallest plan.
+Geometry geometryForBudget(const StreamedBlocks &streamed, ops::MoeShape shape, uint64_t budget) {
+  Geometry geometry = geometryOf(streamed, shape);
+  const uint32_t blocks = static_cast<uint32_t>(streamed.blocks.size());
+  uint64_t smallest = minimumBytesOf(geometry, blocks, shape);
+  if (!streamed.allowArenaReuse || geometry.layouts.size() < 2 || smallest <= budget) return geometry;
+  std::vector<uint32_t> order(geometry.layouts.size());
+  for (uint32_t layout = 0; layout < order.size(); ++layout) order[layout] = layout;
+  std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+    return geometry.blocks[a] < geometry.blocks[b];
+  });
+  Geometry smallestGeometry = geometry;
+  for (const uint32_t layout : order) {
+    geometry.shared[layout] = true;
+    const uint64_t bytes = minimumBytesOf(geometry, blocks, shape);
+    if (bytes <= budget) return geometry;
+    if (bytes < smallest) {
+      smallest = bytes;
+      smallestGeometry = geometry;
+    }
+  }
+  return smallestGeometry;
 }
 
 } // namespace
@@ -312,8 +340,8 @@ struct ExpertStore::Impl {
   struct Size final {
     ExpertLayout layout;
     uint32_t blocks = 0;
-    // Whether its layout is of several blocks (Geometry::streams).
     bool streams = false;
+    bool shared = false;
     uint32_t slots = 0;
     // Projection z's plane i from regions[z][i] of the arena on.
     std::array<std::array<uint64_t, 3>, 3> regions{};
@@ -441,6 +469,8 @@ struct ExpertStore::Impl {
     ExpertStoreStats::Use *use = nullptr;
   } plan;
   uint64_t arenaTotal = 0;
+  metal::MetalBuffer sharedArena;
+  uint32_t sharedLayout = kNoSlot;
   // FORK (cache-aware routing): the selection-only route bias (ops::MoE::addRoutes), a
   // float per block and expert: -biasDelta while the expert is not resident
   // in the block, 0 while it is; empty without SPLASH_ROUTE_BIAS. Written
@@ -512,6 +542,16 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
                               ops::MoePhase phase, uint32_t rows, ExpertStoreStats::Use &use) {
   Block &block = blocks[index];
   Size &size = sizes[block.size];
+  if (size.shared && sharedLayout != block.size) {
+    // The previous layer's expert passes have finished at this host step.
+    // Clear their slots before the same bytes are repacked in another format.
+    if (sharedLayout != kNoSlot) {
+      Size &previous = sizes[sharedLayout];
+      for (uint32_t slot = 0; slot < previous.slots; ++slot) evict(previous, slot);
+      previous.recycling.reset();
+    }
+    sharedLayout = block.size;
+  }
   const bool chunk = longChunk(phase, rows);
   ++serial;
   pendingBlock = index;
@@ -1009,7 +1049,8 @@ void ExpertStore::Impl::readBlockAhead(uint32_t index, ops::MoePhase phase) {
 
 ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, ops::MoeShape shape,
                          ExpertStoreOptions options)
-    : impl_(std::make_shared<Impl>(backend, shape, geometryOf(streamed, shape), std::move(options.readers))) {
+    : impl_(std::make_shared<Impl>(backend, shape, geometryForBudget(streamed, shape, options.memoryBytes),
+                                   std::move(options.readers))) {
   Impl &impl = *impl_;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
@@ -1022,26 +1063,30 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   if (const uint64_t minimum = minimumBytesOf(geometry, blocks, shape); options.memoryBytes < minimum)
     throw std::invalid_argument("expert memory of " + std::to_string(options.memoryBytes >> 20) +
                                 " MiB holds fewer slots than the smallest store (" + std::to_string(minimum >> 20) +
-                                " MiB): a block's experts of each size and every expert of a size of one block, "
-                                "beside the staging and tables");
+                                " MiB) beside the staging and tables");
   const uint64_t fixed = fixedBytesOf(geometry, blocks, shape);
   const uint64_t arenaBudget = options.memoryBytes > fixed ? options.memoryBytes - fixed : 0;
   const uint64_t largest = options.bufferBytes && options.bufferBytes < backend.capabilities().maxBufferLengthBytes
                                ? options.bufferBytes
                                : backend.capabilities().maxBufferLengthBytes;
-  // Every streamed size holds the same share of its experts, but at least a
-  // block's (a prefill chunk may route them all) and at most all of them; a
-  // size of one block all of its: the largest share the arena holds.
+  // Dedicated arenas hold the same share of their experts, but at least
+  // one block. Each layout that shares the common arena gets one block's
+  // slots when active.
   const auto slotsAt = [&](uint32_t size, double share) {
     const uint64_t all = uint64_t{impl.sizes[size].blocks} * shape.experts;
+    if (impl.sizes[size].shared) return uint64_t{shape.experts};
     if (!impl.sizes[size].streams) return all;
     return std::clamp<uint64_t>(static_cast<uint64_t>(share * double(all)), shape.experts, all);
   };
   const auto bytesAt = [&](double share) {
     uint64_t bytes = 0;
-    for (uint32_t size = 0; size < impl.sizes.size(); ++size)
-      bytes += arenaBytes(impl.sizes[size].layout, slotsAt(size, share));
-    return bytes;
+    uint64_t shared = 0;
+    for (uint32_t size = 0; size < impl.sizes.size(); ++size) {
+      const uint64_t arena = arenaBytes(impl.sizes[size].layout, slotsAt(size, share));
+      if (impl.sizes[size].shared) shared = std::max(shared, arena);
+      else bytes += arena;
+    }
+    return bytes + shared;
   };
   // Each layout's blocks in parts[layout] sizes of consecutive blocks: one,
   // and one more while a size's arena takes more than the largest buffer.
@@ -1060,7 +1105,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
           impl.blocks[members[member]].size = static_cast<uint32_t>(impl.sizes.size());
         impl.sizes.push_back({.layout = geometry.layouts[layout],
                               .blocks = static_cast<uint32_t>(to - from),
-                              .streams = geometry.streams(layout)});
+                              .streams = geometry.streams(layout),
+                              .shared = geometry.shared[layout]});
         sizeLayout.push_back(layout);
       }
     }
@@ -1081,10 +1127,11 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     uint32_t over = 0;
     while (over < impl.sizes.size() && arenaBytes(impl.sizes[over].layout, slotsAt(over, low)) <= largest) ++over;
     if (over == impl.sizes.size()) break;
-    if (impl.sizes[over].blocks == 1)
+    if (impl.sizes[over].blocks == 1 || impl.sizes[over].shared)
       throw std::invalid_argument("a block's experts take more than the device's largest buffer");
     ++parts[sizeLayout[over]];
   }
+  uint64_t sharedBytes = 0;
   for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
     Impl::Size &size = impl.sizes[index];
     size.slots = static_cast<uint32_t>(slotsAt(index, low));
@@ -1103,12 +1150,24 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                   {projection.planes[0], projection.planes[1], projection.planes[2]}};
     }
     size.loadGroups = ops::MoE::expertLoadGroups(size.load);
-    size.arena = backend.allocateBuffer(region, metal::BufferStorage::Shared,
-                                        "experts/arena-" + std::to_string(index));
-    impl.arenaTotal += region;
+    if (size.shared) {
+      sharedBytes = std::max(sharedBytes, region);
+    } else {
+      size.arena = backend.allocateBuffer(region, metal::BufferStorage::Shared,
+                                          "experts/arena-" + std::to_string(index));
+      impl.arenaTotal += region;
+    }
     size.recycling = SlotRecycler(size.slots);
     size.ownerBlock.assign(size.slots, kNoSlot);
     size.ownerExpert.assign(size.slots, kNoSlot);
+  }
+  if (sharedBytes) {
+    impl.sharedArena = backend.allocateBuffer(sharedBytes, metal::BufferStorage::Shared, "experts/shared-arena");
+    for (Impl::Size &size : impl.sizes)
+      if (size.shared) size.arena = impl.sharedArena;
+    impl.arenaTotal += sharedBytes;
+    impl.counters.sharedArenaBytes = sharedBytes;
+    impl.counters.slots += shape.experts;
   }
   impl.places = stagingOf(geometry, shape);
   impl.taken.assign(impl.places.count, 0);
@@ -1156,7 +1215,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.counters.arenaBytes = impl.arenaTotal;
   impl.counters.stagingBytes = impl.staging.sizeBytes();
   for (const Impl::Size &size : impl.sizes) {
-    impl.counters.slots += size.slots;
+    if (!size.shared) impl.counters.slots += size.slots;
     impl.counters.experts += uint64_t{size.blocks} * shape.experts;
   }
   impl.fill();
@@ -1191,8 +1250,7 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
     weights.routeProtect = impl.biasProtect;
     weights.routeBiasPrefill = impl.biasPrefill;
   }
-  // The experts of a size of one block stay in their slots: nothing loads
-  // them.
+  // A permanently resident layer needs no load.
   weights.stream = impl.streams(block) ? this : nullptr;
   weights.streamBlock = block;
 }
@@ -1203,7 +1261,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   const Impl::Size &size = impl.sizes[impl.blocks.at(block).size];
   const ops::MoeShape shape = impl.shape;
   if (parts.empty()) throw std::invalid_argument("an expert load serves no step");
-  if (!impl.streams(block)) throw std::invalid_argument("a block of a size of one block does not load");
+  if (!impl.streams(block)) throw std::invalid_argument("a permanently resident block does not load");
   const ops::MoePhase phase = parts.front().plan->phase();
   uint32_t rows = 0;
   std::vector<Impl::PartTiles> tiles;
@@ -1309,11 +1367,13 @@ void ExpertStore::release() {
     std::fill_n(static_cast<float *>(impl.bias.contents()), impl.bias.sizeBytes() / sizeof(float), -impl.biasDelta);
   std::memset(impl.tables.contents(), 0xFF, impl.tables.sizeBytes());
   for (Impl::Size &size : impl.sizes) {
-    impl.backend.releaseMemory(size.arena);
+    if (!size.shared) impl.backend.releaseMemory(size.arena);
     std::ranges::fill(size.ownerBlock, kNoSlot);
     std::ranges::fill(size.ownerExpert, kNoSlot);
     size.recycling.reset();
   }
+  if (impl.sharedArena) impl.backend.releaseMemory(impl.sharedArena);
+  impl.sharedLayout = kNoSlot;
   impl.backend.releaseMemory(impl.staging);
   impl.counters.resident = 0;
   impl.released = true;
@@ -1324,14 +1384,18 @@ bool ExpertStore::restore(const metal::AllocationAdmission &admit) {
   std::lock_guard lock(impl_->mutex);
   Impl &impl = *impl_;
   if (!impl.released) throw std::logic_error("expert memory is not released");
-  uint64_t bytes = impl.staging.sizeBytes();
-  for (const Impl::Size &size : impl.sizes) bytes += size.arena.sizeBytes();
+  const uint64_t bytes = impl.arenaTotal + impl.staging.sizeBytes();
   std::vector<const metal::MetalBuffer *> restored;
   const metal::AllocationResult admitted = admit(bytes, [&] {
     try {
       for (const Impl::Size &size : impl.sizes) {
+        if (size.shared) continue;
         impl.backend.restoreMemory(size.arena);
         restored.push_back(&size.arena);
+      }
+      if (impl.sharedArena) {
+        impl.backend.restoreMemory(impl.sharedArena);
+        restored.push_back(&impl.sharedArena);
       }
       impl.backend.restoreMemory(impl.staging);
     } catch (const metal::MetalAllocationError &) {
@@ -1355,7 +1419,7 @@ uint64_t ExpertStore::fixedBytes(const StreamedBlocks &blocks, ops::MoeShape sha
 }
 
 uint64_t ExpertStore::minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape) {
-  return minimumBytesOf(geometryOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape);
+  return minimumBytesOf(geometryForBudget(blocks, shape, 0), static_cast<uint32_t>(blocks.blocks.size()), shape);
 }
 
 metal::MetalBuffer residentExpertSlots(metal::MetalBackend &backend, uint32_t experts) {

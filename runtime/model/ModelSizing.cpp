@@ -56,6 +56,7 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
                          residentExpertSlotsBytes(layout.experts);
     StreamedBlocks blocks;
     blocks.blocks = gguf::streamedExperts(std::span(streamed).first(layout.layers));
+    blocks.allowArenaReuse = layout.prunedExperts;
     result.expertFloorBytes = ExpertStore::minimumBytes(
         blocks, {layout.hiddenSize, layout.experts, layout.expertsPerToken, layout.expertIntermediateSize});
   }

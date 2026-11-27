@@ -5,6 +5,7 @@
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
+#include "ops/MoE.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -292,6 +293,21 @@ void validateTextConfig(NSDictionary *text, const QwenTargetDimensions &target, 
   const std::string typeLabel =
       std::string("text config rope_parameters ") + typeKey.UTF8String;
   requireEqual(requireString(rope, typeKey, typeLabel), "default", name, typeLabel);
+}
+
+// GGUF exports can prune routed experts. The installer gets this value from
+// expert_count; the weight planner still checks the file against the layout.
+// Previously installed configurations without the field use the family size.
+uint32_t ggufRoutedExperts(NSDictionary *text, const QwenHybridLayout &target, std::string_view family) {
+  if (!text[@"num_experts"]) return target.experts;
+  constexpr uint32_t routerTile = 8;
+  const uint32_t experts = requireWhole(text[@"num_experts"], "text config num_experts");
+  const ops::MoeShape shape{target.hiddenSize, experts, target.expertsPerToken, target.expertIntermediateSize};
+  if (experts <= target.experts && experts % routerTile == 0 && shape.valid()) return experts;
+  throw unsupportedModel("text config num_experts: GGUF " + std::to_string(experts) +
+                         ", " + std::string(family) + " needs a multiple of 8 from " +
+                         std::to_string((target.expertsPerToken + routerTile - 1) / routerTile * routerTile) +
+                         " to " + std::to_string(target.experts));
 }
 
 // An MLX target's quantization, the "quantization" object of its config.json:
@@ -651,11 +667,16 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // (inspectSourceConfiguration), and is not valid; a model root always
   // holds its draft's.
   DFlashDraftLayout dflashLayout;
-  std::visit([&](const auto &layout) {
+  std::visit([&](auto &layout) {
     if (targetSource == TargetSource::Safetensors && !layout.loadsSafetensors)
       throw std::invalid_argument(std::string(layout.family) + " loads from a GGUF only");
     validateTextConfig(text, layout, layout.family, targetSource);
     if (targetSource == TargetSource::Safetensors) requireQuantization(config, layout);
+    if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe) {
+      const uint32_t experts = ggufRoutedExperts(text, layout, layout.family);
+      layout.prunedExperts = experts < layout.experts;
+      layout.experts = experts;
+    }
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
   ModelDescriptor result = makeModelDescriptor(std::move(name), *target, dflashLayout,

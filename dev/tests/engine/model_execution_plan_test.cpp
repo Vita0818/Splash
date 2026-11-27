@@ -263,6 +263,33 @@ void checkSpilledKvGeometry() {
     }, "invalid model runtime geometry", "the K/V of a target without a block index was let spill");
 }
 
+void checkPrunedPrefillReuse() {
+  const auto flash = loadedModel<model::Qwen4ExpWeights>();
+  auto geometry = model::RuntimeGeometry::from(flash, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                               model::StreamedParts::loaded(flash, true));
+  geometry.target.experts = 256;
+  DeviceCapabilities device;
+  device.appleGpuFamily = 10;
+  device.gpuCoreCount = 16;
+  const ops::ExecutionPlans plans(device);
+  const auto original = model::prefillArenaLayout(geometry, plans);
+  geometry.target.prunedExperts = true;
+  const auto compact = model::prefillArenaLayout(geometry, plans);
+  using model::PrefillTensor;
+  const auto offset = [&](PrefillTensor tensor) { return compact.offsets[static_cast<uint32_t>(tensor)]; };
+  require(compact.sizes == original.sizes && compact.bytes < original.bytes,
+          "a pruned Flash-Next did not reuse prefill memory at the same tensor sizes");
+  require(offset(PrefillTensor::GdnPacked) == offset(PrefillTensor::FullPacked) &&
+              offset(PrefillTensor::GdnPacked) == offset(PrefillTensor::ContextProjected),
+          "GDN, attention, and draft context did not take turns using the prefill workspace");
+  const auto captured = static_cast<uint32_t>(PrefillTensor::Captured);
+  require(compact.offsets[captured] + compact.sizes[captured] <= offset(PrefillTensor::ContextProjected),
+          "the draft's temporary workspace overlaps the target rows it reads");
+  for (uint32_t index = 0; index < compact.sizes.size(); ++index)
+    require(compact.offsets[index] + compact.sizes[index] <= compact.bytes,
+            "a prefill tensor extends beyond its shared workspace");
+}
+
 // Arenas are sized from the projections the weights hold, so each must have
 // sizes; an empty one would drop its workspace from the bound silently.
 void checkUnsizedProjection() {
@@ -332,6 +359,7 @@ int main() {
     checkYarnGeometry();
     checkIndexTables();
     checkSpilledKvGeometry();
+    checkPrunedPrefillReuse();
     const auto dense = loadedModel<model::Qwen3_8Weights>();
     const auto sparse = loadedModel<model::Qwen3_6MoeWeights>();
     checkLaneScratch(dense);

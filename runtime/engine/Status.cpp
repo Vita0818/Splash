@@ -156,7 +156,8 @@ void appendStreamedExperts(std::ostringstream &out, const std::optional<model::E
     out << "null";
     return;
   }
-  out << "{\"arena_bytes\":" << experts->arenaBytes << ",\"staging_bytes\":" << experts->stagingBytes
+  out << "{\"arena_bytes\":" << experts->arenaBytes << ",\"shared_arena_bytes\":" << experts->sharedArenaBytes
+      << ",\"staging_bytes\":" << experts->stagingBytes
       << ",\"slots\":" << experts->slots << ",\"experts\":" << experts->experts
       << ",\"resident\":" << experts->resident;
   for (size_t use = 0; use < std::size(kStreamedUses); ++use) {

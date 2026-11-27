@@ -89,12 +89,15 @@ struct StreamedBlocks final {
   std::vector<gguf::StreamedExperts> blocks;
   std::shared_ptr<const void> sources;
   std::vector<std::function<void()>> checks;
+  // Prefer dedicated layout arenas. Under a tighter budget, let less common
+  // layouts take turns using one arena of at least one layer's experts.
+  bool allowArenaReuse = false;
 };
 
 struct ExpertStoreOptions final {
   // Every byte the store allocates (--expert-memory): its staging and tables
   // (ExpertStore::fixedBytes), and in the rest the arenas' slots, which hold
-  // at least a block's experts of each size and all of a size of one block.
+  // at least a block's experts per dedicated arena or shared arena.
   uint64_t memoryBytes = 0;
   // The readers its reads run on: the engine's one pool, which the other
   // streamed weights and KV reads share.
@@ -106,11 +109,9 @@ struct ExpertStoreOptions final {
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
 public:
-  // Allocates the arenas, the staging and the slot tables, and reads the
-  // experts of the sizes of one block. Throws std::invalid_argument when a
-  // block's experts differ from `shape`, or when options.memoryBytes, less
-  // the staging and tables (fixedBytes), holds fewer slots than a block's
-  // experts of each streamed size and every expert of a size of one block.
+  // Allocates the arenas, staging and slot tables, then loads any permanently
+  // resident layers. Throws std::invalid_argument for an incompatible shape
+  // or a budget below the store's minimum.
   ExpertStore(metal::MetalBackend &backend, StreamedBlocks blocks, ops::MoeShape shape, ExpertStoreOptions options);
   ~ExpertStore() override;
   ExpertStore(const ExpertStore &) = delete;
@@ -133,13 +134,10 @@ public:
   [[nodiscard]] bool released() const noexcept override;
   void release() override;
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
-  // The bytes a store of these blocks allocates besides its arenas: its
-  // staging, slot tables, jobs and the decode prediction's buffers.
+  // The staging, tables, jobs and prediction buffers with dedicated arenas.
   [[nodiscard]] static uint64_t fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
   // The smallest store of these blocks (ExpertStoreOptions::memoryBytes),
-  // which the constructor refuses a byte less than: its fixed bytes, a
-  // block's experts of each streamed size and every expert of a size of one
-  // block.
+  // including arena reuse for eligible models.
   [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
 
 private:

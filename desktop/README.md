@@ -18,6 +18,15 @@ the model; **Stop** unloads it and ends its processes. The model files stay on
 disk. Quitting the app also stops its server; a server whose desktop
 supervisor disappears stops itself.
 
+Flash-Next GSQ-RCO Coder uses the same local-model workflow. Select its
+first GGUF shard, matching vision projector, and the Flash-Next DFlash2
+draft. The loader reads the routed expert count from the GGUF. For its
+pruned layouts, the engine can share an expert arena when the memory
+budget cannot hold dedicated arenas. It also reuses prefill scratch
+across recurrent attention, indexed attention, and draft context.
+The residency and prefill reuse follow the memory management approach
+documented by [the tuned Strata build](https://huggingface.co/baytizzel/Qwen3.8-Flash-Next-IQ3_S-Strata-M5Pro-48gb).
+
 The first-run preset is 262,144 context tokens, `15500M` runtime memory,
 16 GiB of temporary SSD cache, and a 55-minute request timeout. The default
 model-process physical-footprint guard samples for a 16,000,000,000-byte

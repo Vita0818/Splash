@@ -595,6 +595,20 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   require(check("gguf", "none", flashConfig, flashMetadata, std::nullopt) == "Qwen3.8-Flash-Next" &&
               check("gguf", "none", flashConfig, flashMetadata, flashDraft) == "Qwen3.8-Flash-Next",
           "Qwen3.8-Flash-Next's GGUF config and metadata were not found to be its family");
+  const std::string coderConfig = replaced(flashConfig, R"("num_experts": 512)", R"("num_experts": 256)");
+  const std::string coderMetadata =
+      replaced(flashMetadata, R"("qwen4exp.expert_count": 512)", R"("qwen4exp.expert_count": 256)");
+  require(check("gguf", "none", coderConfig, coderMetadata, flashDraft) == "Qwen3.8-Flash-Next",
+          "the pruned Flash-Next Coder shape did not accept the family's DFlash2 draft");
+  const std::string legacyFlash = replaced(flashConfig, R"("num_experts": 512,)", "");
+  require(check("gguf", "none", legacyFlash, flashMetadata, flashDraft) == "Qwen3.8-Flash-Next",
+          "a previously installed GGUF config did not retain the family's expert count");
+  rejects([&] { static_cast<void>(check("gguf", "none", coderConfig, flashMetadata, flashDraft)); },
+          "GGUF metadata does not match the target: expert_count 512 (expected 256)",
+          "a pruned config could be used with a different GGUF's expert count");
+  const std::string invalidCoder = replaced(coderConfig, R"("num_experts": 256)", R"("num_experts": 255)");
+  rejects([&] { static_cast<void>(check("gguf", "none", invalidCoder, coderMetadata, flashDraft)); },
+          "needs a multiple of 8", "a pruned config with an incomplete router tile was accepted");
   rejects([&] { static_cast<void>(check("gguf", "none", flashConfig, flashMetadata, dense.draft)); },
           "draft config hidden_size mismatch: checkpoint 5120, runtime 2560", "another family's draft was accepted");
   // Its draft reads the mean of a layer's streams, which a config states or

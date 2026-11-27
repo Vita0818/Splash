@@ -88,7 +88,7 @@ def build(archive: Path, products: Path, output: Path, icon: Path | None):
             "CFBundleDisplayName": "Splash", "CFBundleExecutable": "Splash",
             "CFBundleIdentifier": "cn.vita.splash24gb", "CFBundleName": "Splash",
             "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.4.0",
-            "CFBundleVersion": "1", "LSMinimumSystemVersion": "26.4",
+            "CFBundleVersion": "2", "LSMinimumSystemVersion": "26.4",
             "LSApplicationCategoryType": "public.app-category.developer-tools",
             "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
             "NSHighResolutionCapable": True,
