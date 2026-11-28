@@ -1,159 +1,199 @@
-# splash-24gb
+# Splash for Apple silicon
 
-This repository also includes a macOS **Splash** desktop app adapted to this
-1.4 community runtime. It starts and unloads local models through the app,
-with a sampled model-process memory guard and a visible switch for
-cache-aware routing. The desktop interface is derived from the official
-Splash 1.7.0 source; the runtime remains this 1.4-based community fork.
-See [desktop setup and build notes](desktop/README.md) for the scope,
-settings, provenance, and limitations.
+Run **Qwen3.8-Flash-Next** locally from a native macOS app. This community
+build combines Splash's Metal runtime and SSD expert streaming with a smaller
+memory layout for expert-pruned GGUFs. Add Flash-Next Q2 and GSQ-RCO Coder to
+the same app and load each with its own weights.
 
-**A fork of [Splash](https://github.com/incoai/splash) that makes Qwen3.8-Flash-Next decode
-faster on a 24 GB Mac: about 30 → 49 tok/s on a MacBook Air.**
+[Build the app](#build-the-app) · [Load a model](#load-a-model) ·
+[How the engine works](#how-the-engine-works) · [Verification](#verification) ·
+[中文快速上手](#中文快速上手)
 
-Flash-Next is too big for a 24 GB Mac's memory, so Splash keeps only some of the model's
-experts in RAM and reads the rest from the SSD while it generates. This fork cuts down how
-often it waits on the SSD.
+## What you get
 
-> Tested on one model only: `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`. Other models
-> haven't been tested and may get no benefit.
-> Not affiliated with or endorsed by incoai. The original Splash README is kept as
-> [README-upstream.md](README-upstream.md).
+- A native model picker with **Start** and **Stop**, a local chat interface,
+  and an OpenAI-compatible API for applications and agents.
+- SSD-backed expert streaming, asynchronous reads, and GPU work that overlaps
+  expert loading. The engine preserves the selected model's weight formats.
+- Support for the 512-expert Q2 layout and the 256-expert GSQ-RCO Coder layout.
+  Both models select 10 routed experts per token.
+- DFlash2 speculative decoding, long-context prefix reuse and KV spill, and
+  image input when a matching vision projector is supplied.
 
-## Results
+## Build the app
 
-24 GB M5 MacBook Air, Flash-Next Q2_0, 256K context, `--max-memory 17920M`:
+Use an **Apple M3 or newer** Mac with **macOS 26.4 or later**, full Xcode,
+Apple's Metal 4 toolchain, and Python 3.12–3.14. Open Xcode once so its license
+and first-launch setup are complete. Install the Metal component if it is
+missing.
 
-| Engine | Decode tok/s | Expert hit rate |
-|---|---|---|
-| Stock Splash 1.4.0 | ~29–30 | 0.83 |
-| + cache-aware routing | ~42 | 0.95 |
-| + desk-first overlap | **~49** (45 in a real 10-turn agent session) | 0.95 |
-
-Decode speed is the average over code / tool-call / explanation prompts at temp 0.7, thinking
-off, with the machine cool. Only ~6,800 of the model's 24,576 experts fit in RAM.
-
-## How it works
-
-- **Cache-aware routing.** Each token picks 10 experts per layer. The top few are chosen
-  exactly as normal. For the rest, experts already in RAM get a small preference, so the model
-  needs fewer SSD reads. This changes the exact words the model writes. On a small private
-  test set (code with hidden tests, rare facts, math, tool calls) it scored the same as stock,
-  but that's a smoke test, not a full benchmark.
-- **Desk-first overlap.** In each layer, the GPU starts on the experts already in RAM while the
-  missing ones are still loading from the SSD. This doesn't change the output (greedy output is
-  token-identical to the engine with it off). It hides about 70% of the SSD waiting.
-- **Lazy vision.** Keeps the image encoder out of RAM until the first image request, so more
-  experts fit in memory. If you never send images, Splash's own `--language-only` does the
-  same job without this flag.
-
-## Build and run
-
-### 1. Requirements
-
-- An M3 or newer Mac, macOS 26.4+.
-- Full Xcode (not just the Command Line Tools), opened once so its licence is accepted.
-- Homebrew Splash **1.4.0**: `brew install incoai/tap/splash`, then check with
-  `splash --version`. The fork only supports 1.4.0, and a newer Splash may not match the
-  fork's engine. Run `brew pin splash` so Homebrew doesn't upgrade it under you.
-
-The fork reuses Homebrew Splash's Python server and installer, and your Homebrew install isn't
-changed.
-
-### 2. Build
-
-```bash
-git clone https://github.com/dlync/splash-24gb.git && cd splash-24gb
-xcodebuild -downloadComponent MetalToolchain   # missing by default
-make -j4                                       # ~3 min
+```sh
+xcodebuild -downloadComponent MetalToolchain
 ```
 
-### 3. Make a separate copy of Splash with the fork's engine
+Build the native engine and SwiftUI application, then package them with the
+official Splash 1.4.0 runtime archive. The packager checks the archive's
+SHA-256 and signs the resulting app ad hoc for local use.
 
-Run this from the `splash-24gb` folder after building. Stop the fork's server first if it's
-running. It's safe to re-run (do that after each rebuild), and it only ever replaces
-`~/splash-24gb-run`:
+```sh
+git clone https://github.com/Vita0818/Splash.git
+cd Splash
 
-```bash
-FORK=~/splash-24gb-run
-SRC="$(brew --prefix splash)/libexec" && [ -d "$SRC" ] && \
-[ -x build/splash ] && [ -f build/splash.metallib ] && [ -f build/host-step.metallib ] && \
-rm -rf "$FORK" && cp -R "$SRC" "$FORK" && \
-cp build/splash build/splash.metallib build/host-step.metallib "$FORK/engine/" && \
-mkdir -p "$FORK/bin" && \
-printf '#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE=1\nexec "%s/python/bin/python3" -u "%s/install/launcher.py" "$@"\n' \
-  "$FORK" "$FORK" > "$FORK/bin/splash" && \
-chmod +x "$FORK/bin/splash" && echo "OK: $FORK/bin/splash" || \
-echo "FAILED: run this from the splash-24gb folder after 'make', with Homebrew Splash installed"
+make -j4
+swift build --package-path app --scratch-path "$PWD/build/swift-native" \
+  --build-system native -j 4
+
+curl --fail --location \
+  --output build/splash-1.4.0-arm64-macos26.tar.gz \
+  https://github.com/incoai/splash/releases/download/1.4.0/splash-1.4.0-arm64-macos26.tar.gz
+python3 desktop/build_app.py \
+  --runtime-archive build/splash-1.4.0-arm64-macos26.tar.gz
+
+open build/Splash.app
 ```
 
-### 4. Run
+The source build produces `build/Splash.app`. The packager requires an empty
+output path. Pass `--output` to stage a rebuild at a fresh path before replacing
+an existing app. See the [desktop build notes](desktop/README.md) and the
+[development guide](DEVELOPMENT.md) for packaging and native build options.
 
-Stop any stock Splash server first (both use port 8000), then:
+If Xcode cannot find `metal` or `metallib` after the component is installed,
+pass the absolute paths to those tools with Make's `METAL` and `METALLIB`
+variables.
 
-```bash
-SPLASH_ROUTE_BIAS=2 SPLASH_ROUTE_PROTECT=4 \
-SPLASH_DESK_FIRST=1 SPLASH_DESK_OVERLAP=1 \
-SPLASH_LAZY_VISION=1 \
-~/splash-24gb-run/bin/splash serve --model ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0 \
-  --max-memory 17920M --max-context 256K --max-cache-disk 16G
+## Load a model
+
+Download the GGUF files from the model publisher. Keep every numbered shard of
+a split GGUF beside its first shard. Store the matching vision projector and
+the Flash-Next DFlash2 draft somewhere you can select them.
+
+| Model | Layout | Files |
+| --- | --- | --- |
+| Flash-Next GSQ-RCO `Q2_0` | 512 routed experts per layer, 10 active per token | [ISTA-DASLab Q2 GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) |
+| Flash-Next GSQ-RCO Coder `IQ1_M` | 256 routed experts per layer, 10 active per token, mixed quantization | [ISTA-DASLab Coder GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/tree/bba88856f8c3c0c9e40e45f82d05e228b814ac43) |
+| Flash-Next DFlash2 | Separate draft model used by the Splash verifier | [incoai DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) |
+
+The pinned Coder release has two shards under `IQ1_M/`. Its first shard
+contains the transformer weights and its second shard contains the PLE lookup
+table. Together they occupy **58.4 GB** on disk. Allow additional space for the
+draft, the projector, and the temporary SSD cache.
+
+1. Open **Splash** and click **Add Model from This Mac…**. Select the first
+   GGUF shard, or the sole GGUF if the model uses one file.
+2. In the model's menu, use **Choose Draft Model…** and select the folder
+   containing the Flash-Next DFlash2 `config.json` and `model.safetensors`.
+3. For images, select **Choose Vision Projector…** and choose the projector
+   from the same model release. For the pinned Coder weights, that file is
+   `mmproj-Qwen3.8-Flash-Next-BF16.gguf`.
+4. Select the model and click **Start**. **Stop** unloads the model. Add the
+   other quantization as a separate model entry to switch between them.
+
+The default API address is `http://127.0.0.1:8000/v1`. Read the model ID from
+`/v1/models` and use it in your client's requests. For a default loopback
+instance, inspect the live model and engine state with these endpoints.
+
+```sh
+curl --fail http://127.0.0.1:8000/v1/models
+curl --fail http://127.0.0.1:8000/status
 ```
 
-- **First run:** it downloads the model and its draft model (several GB). The downloads are
-  shared with stock Splash, so you won't get a second copy if you already have them.
-- **Check it's the fork:** at startup you should see `FORK: SPLASH_DESK_FIRST on` and
-  `FORK: SPLASH_DESK_OVERLAP on`. If you don't, the fork engine isn't running.
-- **Using it:** once it prints `Ready`, open <http://127.0.0.1:8000> or point any
-  OpenAI-compatible app at it. Agents work the same as upstream, using the fork's launcher,
-  e.g. `~/splash-24gb-run/bin/splash opencode`. Press Ctrl+C to stop.
-- **`--max-cache-disk 16G`** lets the context spill to the SSD, which is what makes 256K
-  possible in 24 GB. It uses up to 16 GB of disk.
+### Memory and routing options
 
-All other Splash options and the API work as upstream. See
-[README-upstream.md](README-upstream.md).
+A fresh desktop configuration starts with the following settings. Change them
+under **Launch Options** after stopping the model.
 
-### Going back / uninstalling
+| Setting | Default | Scope |
+| --- | --- | --- |
+| Context window | 262,144 tokens | Maximum sequence length requested from the engine. |
+| Engine memory budget | `15500M` | The runtime's allocation budget, including room for KV and expert buffers. |
+| Model memory guard | 16,000,000,000 bytes | Samples the model processes' physical footprint and stops the owned server if a sample exceeds the limit. |
+| Temporary SSD cache | `16G` | Space available for cached state and spillable KV data. |
+| Request timeout | 55 minutes | Time allowed for a request, including a cold long prefill. |
+| Prefer cached experts | On | Gives available experts a routing preference. Turn it off to use the model's original router scores. |
 
-Stock `splash` is untouched and works exactly as before. To remove the fork, delete
-`~/splash-24gb-run` and the cloned `splash-24gb` folder.
+The engine budget and physical-memory guard are independent settings. System
+file cache and other applications have their own memory use. Large cold prompts
+take time to prefill. If you measure a long-context run, record the actual
+input length, cached prefix, and output length along with the configured
+window.
 
-## Flags
+## How the engine works
 
-Every runtime feature is an environment variable and **off by default** (one build-time
-setting is listed at the end). With none set, the output is the same as Splash 1.4.0.
+1. **Model loading.** The GGUF installer derives the routed expert count from
+   the file. The runtime checks the count, router, and expert tensors against
+   the selected layout. Coder's pruning and mixed quantization are properties
+   of the published weights.
+2. **Expert streaming.** Splash keeps some expert weights in unified memory
+   and reads uncached experts from the SSD. During decoding, the resident-first
+   schedule runs the selected experts that are already in memory on the GPU
+   while SSD reads bring in the missing ones.
+3. **Cache-aware routing.** The desktop's optional preference protects the
+   highest-ranked choices and favors cached experts for the remaining
+   positions. It can change which experts are selected and can change
+   answers. The resident-first read/compute overlap is a separate scheduler
+   feature.
+4. **Memory reuse for pruned models.** When dedicated cache arenas for all
+   quantization layouts do not fit the budget, the less common layouts can
+   take turns in a shared expert arena. Splash invalidates the previous
+   layout's slots before replacing their contents. For pruned Flash-Next,
+   recurrent attention, indexed attention, and DFlash2 context preparation
+   also reuse temporary prefill storage. Persistent tensors keep their own
+   storage.
+5. **Long context, vision, and drafting.** The PLE n-gram embedding stays on SSD
+   and is read through a row cache when streaming is needed. The runtime can
+   reuse prompt prefixes and page parts of the KV cache to SSD. It can load
+   the vision encoder when an image request needs it. DFlash2 proposes token
+   blocks for the Flash-Next target to verify.
 
-| Variable | What it does |
-|---|---|
-| `SPLASH_ROUTE_BIAS=d` | Cache-aware routing: lowers the score of experts not in RAM by `d` (2 recommended). Routing weights still use the real scores. Changes outputs. |
-| `SPLASH_ROUTE_PROTECT=n` | Used with `SPLASH_ROUTE_BIAS`: how many of the top experts are always picked normally (4 recommended; 6 if unset; 10 or more turns the preference off). |
-| `SPLASH_ROUTE_BIAS_PREFILL=1` | Also apply the routing preference while reading the prompt (off by default). |
-| `SPLASH_DESK_FIRST=1` + `SPLASH_DESK_OVERLAP=1` | Desk-first overlap ("desk-first": work on what's already on your desk while the rest is fetched). Set both for the speedup. Doesn't change outputs. |
-| `SPLASH_LAZY_VISION=1` | Lazy vision. The first image request after a load is slower and needs ~0.85 GiB free; if that memory isn't free, the request waits until it is. |
+## Verification
 
-Experimental and measurement flags (not needed for the speedup):
+**Desktop 1.4.0, build 2** was built, locally signed, and launched. The GGUF
+installer suite passed 30 tests. Native checks covered the 256-expert
+configuration, mixed-format Metal execution, shared-cache slot invalidation,
+cache release and restore, and the prefill memory layout.
 
-| Variable | What it does |
-|---|---|
-| `SPLASH_PREDICT_BIAS=0`, `SPLASH_PREDICT_TOPK=k`, `SPLASH_AHEAD_LIMIT=n` | Read-ahead tuning. Output unchanged, and no gain on top of desk-first. `SPLASH_PREDICT_BIAS=0` also costs ~50% more SSD reads. |
-| `SPLASH_AHEAD_READERS`, `SPLASH_SYNC_PIECE_KIB` | Reader threads / read size. No gain found (my SSD peaks at ~6.5 GB/s). |
-| `SPLASH_SPLIT_TAIL=n` | Runs the expert pass in two parts. Used to measure that cost. |
-| `SPLASH_ROUTE_TRACE=file` | Expert hit/miss and SSD wait trace. **No size limit**: grows by megabytes per minute, so short runs only. |
-| `SPLASH_HIDDEN_LOG=file`, `SPLASH_HIDDEN_LOG_MAX_MB` | Dumps model activations + chosen experts per step. 8 GiB per run by default, and it appends across runs. **Holds data derived from users' prompts. Don't use it on a shared server.** |
-| `-DSPLASH_PREFILL_GROUP_CHUNKS=n` (build time) | Prompt-reading group size (default 4). |
+| Run | Observed result |
+| --- | --- |
+| Q2 on a 24 GB M5 | The packaged app read an image, completed five dependent tool calls, and passed the final answer checks. |
+| Q2 context and memory | The server advertised 262,144 tokens. The largest request in this smoke test contained 1,693 input tokens. Observed model-process physical footprint peaked at 14.473 GB under the 16 GB guard. |
+| GSQ-RCO Coder `IQ1_M` | The pruned configuration and the mixed-format execution path passed fixture tests. Loading the complete Coder weights and measuring near-full-context inference, vision, tool use, memory, and speed remain pending. |
 
-## Limits
+For source checks, run `make check` on an Apple Silicon Mac with a working
+Metal toolchain. The [development guide](DEVELOPMENT.md) describes the
+weight-free checks and the separate real-model tests.
 
-- One model, one machine (24 GB M5 MacBook Air), one Splash version (1.4.0). Your numbers will
-  differ.
-- Reading long prompts (~500 tok/s, GPU-bound) isn't faster. Splash's prefix cache makes
-  later turns fast.
-- Speed drops when the Mac heats up under long runs.
+## Source layout and upstreams
 
-## License
+| Path | Responsibility |
+| --- | --- |
+| [`app/`](app/) | SwiftUI desktop interface and launch options. |
+| [`desktop/`](desktop/) | App packaging, server lifecycle, and the physical-memory guard. |
+| [`install/`](install/) | GGUF metadata, model assembly, and draft/projector selection. |
+| [`runtime/`](runtime/) | Metal model execution, SSD expert and KV streaming, arena planning, and DFlash2. |
+| [`server/`](server/) | Local chat, model discovery, and the HTTP API. |
 
-Apache-2.0, the same as upstream (see [LICENSE](LICENSE)). This fork modifies files from
-[incoai/splash](https://github.com/incoai/splash) 1.4.0. Changed code is marked with `FORK`
-comments; the full list of changes is
-[this comparison](https://github.com/incoai/splash/compare/1.4.0...dlync:splash-24gb:fork-main).
-Some kernels are adapted from llama.cpp; see [third-party notices](THIRD_PARTY_NOTICES).
-Model weights keep their own licences. Splash is a project of incoai.
+- [incoai/Splash 1.4.0](https://github.com/incoai/splash/releases/tag/1.4.0)
+  provides the runtime baseline.
+  The SwiftUI interface is adapted from [Splash 1.7.0](https://github.com/incoai/splash/commit/61f6d51).
+- [dlync/splash-24gb](https://github.com/dlync/splash-24gb/tree/5fa9adc1afb78f98e71cd6ff035e20f21953fb0a)
+  provides the community streaming optimizations, cache-aware routing and
+  resident-first overlap.
+- [Splash's pruned GGUF support](https://github.com/incoai/splash/commit/7b21db34691064c54159a6eb8c542c28c8752ab5)
+  informed this branch's Coder loading changes.
+  [The tuned Strata builds](https://huggingface.co/baytizzel/Qwen3.8-Flash-Next-Coder-IQ1_M-Strata-M5Pro-48gb#the-engine)
+  informed the arena and prefill reuse adapted to Splash's Metal runtime.
+
+This is an independent community build. The source is under
+[Apache License 2.0](LICENSE), with
+[runtime](THIRD_PARTY_NOTICES) and [desktop](app/THIRD_PARTY_NOTICES)
+third-party notices. Model weights and their licenses are available from
+their publishers. The original [upstream README](README-upstream.md) is
+included for reference.
+
+## 中文快速上手
+
+在 M3 或更新的 Mac 上按[编译步骤](#build-the-app)打包 `Splash.app`。
+打开 App 后，通过 **Add Model from This Mac…** 加入 GGUF 的首个分片，
+在该模型的菜单里关联 DFlash2 文件夹和匹配的视觉投影器，再点 **Start**。
+Q2 已经用发布这版的引擎跑通带图与多轮工具调用。Coder 的 256 专家适配和
+混合量化缓存已通过合成测试，完整权重及近满 256K 的实测待验收。
