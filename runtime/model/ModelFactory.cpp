@@ -8,12 +8,14 @@
 #include "model/SparseRowStore.hpp"
 #include "model/VisionLoader.hpp"
 
+#include <cstdlib>
 #include <sys/sysctl.h>
 
 #include <array>
 #include <functional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace splash::model {
@@ -37,6 +39,12 @@ std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root
   if (descriptor.visionSource != VisionSource::Safetensors && descriptor.visionSource != VisionSource::Gguf)
     return nullptr;
   return std::make_unique<VisionLoader>(root / "vision", descriptor.visionSource, descriptor.vision);
+}
+
+bool inklingVisionOnDemand(const ModelDescriptor &descriptor) noexcept {
+  const char *value = std::getenv("SPLASH_LAZY_VISION");
+  return value && std::string_view(value) == "1" && descriptor.hasVision() &&
+         descriptor.vision.tower == ops::VisionTower::Inkling;
 }
 
 VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
@@ -147,9 +155,17 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   // the vision tower's and the draft's here, the target's by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
   DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  if (vision && inklingVisionOnDemand(descriptor)) {
+    // Validate the tower and create stable views before the language
+    // weights take up memory, then give back the tower's buffers.
+    result.visionImages = std::make_shared<WeightImages>(backend, images.contentIdentity());
+    result.vision = loadVisionWeights(backend, *result.visionImages, vision.get());
+    result.onDemandVisionBytes = std::exchange(result.vision.actualAllocatedBytes, 0);
+    result.visionImages->release();
+  }
   result.target = loadTarget(backend, images, root, result.descriptor, options);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
-  result.vision = loadVisionWeights(backend, images, vision.get());
+  if (!result.visionImages) result.vision = loadVisionWeights(backend, images, vision.get());
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
                                         result.targetFiles().end());

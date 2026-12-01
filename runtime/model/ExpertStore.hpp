@@ -183,7 +183,12 @@ public:
   // predict its routes.
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
-               const std::function<void()> &beside = {}) const override;
+               const std::function<void()> &beside = {},
+               std::optional<ops::MoeReadAhead> readAhead = std::nullopt) const override;
+  [[nodiscard]] bool overlapsPrefill(uint32_t rows) const noexcept override;
+  void addSplitPrefill(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
+                       std::optional<ops::MoeReadAhead> readAhead, const std::function<void()> &resident,
+                       const std::function<void()> &gateUp) const override;
   [[nodiscard]] ExpertStoreStats stats() const;
   // The bytes its loads read from the sources, of both phases, as the last
   // round published them (ExpertStoreStats::Use::readBytes): a command's

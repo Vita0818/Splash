@@ -1980,6 +1980,43 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
   return failures;
 }
 
+// Residency can change the ranking below the protection boundary. Its
+// penalty must not change the sigmoid weights or the checkpoint's bias.
+void cacheAwareInklingRouting(MetalBackend &backend) {
+  constexpr uint32_t experts = 4, topK = 2;
+  std::array<float, SPLASH_MOE_EXPERT_SLOTS> logits{2.0f, 1.5f, 1.25f, -2.0f};
+  const std::array<float, experts> learned{0.04f, 0.08f, 0.02f, 0.0f};
+  const std::array<uint32_t, experts> slots{MOE_SLOT_ABSENT, MOE_SLOT_ABSENT, 1, 2};
+  const auto upload = [&](const auto &values, const char *label) {
+    MetalBuffer buffer = backend.allocateBuffer(sizeof(values), BufferStorage::Shared, label);
+    std::memcpy(buffer.contents(), values.data(), sizeof(values));
+    return buffer;
+  };
+  const MetalBuffer input = upload(logits, "cache routing scores");
+  const MetalBuffer bias = upload(learned, "learned expert bias");
+  const MetalBuffer resident = upload(slots, "resident experts");
+  const MetalBuffer routes = backend.allocateBuffer(topK * sizeof(uint32_t), BufferStorage::Shared, "routes");
+  const MetalBuffer weights = backend.allocateBuffer(topK * sizeof(float), BufferStorage::Shared, "weights");
+  for (const uint32_t protectedRank : {1u, topK}) {
+    CommandGraph graph;
+    graph.add("moe_route_select_f32_sigmoid_biased_s0_cached", {input, bias, routes, weights, resident},
+              MoeCachedRouteParams{{{1, 1, experts, topK}, 8.0f}, 1.0f, protectedRank},
+              {1, 1, 1}, {SPLASH_MOE_EXPERT_SLOTS, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const auto *selected = static_cast<const uint32_t *>(routes.contents());
+    const auto *weighted = static_cast<const float *>(weights.contents());
+    const uint32_t second = protectedRank == 1 ? 2u : 1u;
+    require(selected[0] == 0 && selected[1] == second, "Inkling cache routing selected the wrong experts");
+    const auto sigmoid = [](float value) { return 1.0f / (1.0f + std::exp(-value)); };
+    const float firstWeight = sigmoid(logits[0]), secondWeight = sigmoid(logits[second]);
+    const float scale = 8.0f / (firstWeight + secondWeight);
+    require(std::abs(weighted[0] - scale * firstWeight) < 3e-5f &&
+                std::abs(weighted[1] - scale * secondWeight) < 3e-5f,
+            "Inkling cache routing changed the selected experts' model weights");
+  }
+  printf("Inkling cache routing: checkpoint bias, protected ranks and raw weights PASS\n");
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
@@ -1997,6 +2034,7 @@ int main(int argc, const char *argv[]) {
         return failed ? 1 : 0;
       }
       bufferExtents(backend);
+      if (kShape.selectionBias) cacheAwareInklingRouting(backend);
       // The float projections and the router's formats are the same
       // whatever the routing: a biased routing's build runs its MoE alone.
       const bool floats = !kShape.selectionBias;

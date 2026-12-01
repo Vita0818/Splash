@@ -96,6 +96,22 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
   return !released_;
 }
 
+void WeightImages::restoreWithinAdmission() {
+  if (!released_ || restored_ || writing_ || backend_->commandInFlight())
+    throw std::logic_error("synchronous image restore requires idle released weights");
+  try {
+    for (Image &image : images_) {
+      backend_->restoreMemory(image.buffer);
+      ++restored_;
+      image.write(contentsOf(image.buffer), image.buffer);
+    }
+  } catch (...) {
+    release();
+    throw;
+  }
+  released_ = false;
+}
+
 std::vector<WeightImages::Contents> WeightImages::contents() const {
   std::vector<Contents> result;
   for (const Image &image : images_) {

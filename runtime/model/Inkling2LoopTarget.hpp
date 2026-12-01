@@ -94,9 +94,12 @@ private:
   // The MoE block of the application's weight layer, which every pass of a
   // loop layer loads again.
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t application) const;
+  [[nodiscard]] ops::MoeReadAhead moeReadAhead(uint32_t application) const noexcept {
+    return schedule_.moeReadAhead(application);
+  }
   // Its routed work and the FFN's convolution onto the residual into its
   // output rows, a decode step's run by the MoE combine.
-  void addPrefillExperts(PrefillStep &step, uint32_t application) const;
+  void addPrefillExperts(PrefillStep &step, uint32_t application, bool loadedGateUpDone) const;
   // The final mix and output norm into buffers.hidden[1], a decode step's
   // into its final hidden rows, which the draft captures at id
   // applications() and its head then reads.

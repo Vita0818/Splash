@@ -187,6 +187,15 @@ struct Inkling2LoopSchedule final {
     return gated(application) && weightLayer(application) == shape.loopFirstLayer;
   }
 
+  // Experts are stored by physical layer, but read-ahead follows the next
+  // application. After a restart, the next layer reads the pre-loop state
+  // and gated messages instead of the current block's sequential output.
+  [[nodiscard]] constexpr ops::MoeReadAhead moeReadAhead(uint32_t application) const noexcept {
+    const uint32_t next = application + 1;
+    if (next >= applications()) return {.block = shape.weightLayers, .predictRoutes = false};
+    return {.block = weightLayer(next), .predictRoutes = !restarts(next)};
+  }
+
   // The stack's planes, one per block.
   [[nodiscard]] constexpr uint32_t stackPlanes() const noexcept {
     return shape.weightLayers / shape.blockResidualPeriod;
@@ -473,6 +482,9 @@ static_assert([] {
          layout.packedFullWidth == layout.queryProjectionWidth() && layout.querySegmentsWidth() == 6552 &&
          layout.vocabularyTokens <= layout.vocabularySize && s.weightLayer(17) == 17 && s.weightLayer(18) == 6 &&
          s.weightLayer(41) == 17 && s.weightLayer(42) == 18 && s.weightLayer(47) == 23 && s.pass(30) == 2 &&
+         s.moeReadAhead(5) == ops::MoeReadAhead{6, true} && s.moeReadAhead(17) == ops::MoeReadAhead{6, false} &&
+         s.moeReadAhead(29) == ops::MoeReadAhead{6, false} && s.moeReadAhead(41) == ops::MoeReadAhead{18, true} &&
+         s.moeReadAhead(47) == ops::MoeReadAhead{24, false} &&
          s.pass(42) == 0 && s.restarts(18) && s.restarts(30) && !s.restarts(6) && s.gated(29) && !s.gated(17) &&
          !s.gated(42) && s.full(5) && s.full(29) && !s.full(28) && s.boundary(24) && !s.boundary(25) &&
          s.input(0) == Inkling2LoopRows{K::Stack, 0} && s.output(5) == Inkling2LoopRows{K::Stack, 1} &&

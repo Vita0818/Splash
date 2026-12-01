@@ -3,6 +3,7 @@
 #include "Supervision.hpp"
 #include "metal/Allocation.hpp"
 #include "metal/DeviceCapabilities.hpp"
+#include "metal/InlineVector.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -153,10 +154,14 @@ struct AddressTable {
   bool writes = false;
 };
 
+// The production kernels' common binding lists fit inline; wide dispatches
+// can still grow.
+inline constexpr size_t kInlineBufferBindings = 20;
+
 struct ComputeDispatch {
   std::string pipelineName;
-  std::vector<BufferBinding> buffers;
-  std::vector<BytesBinding> bytes;
+  InlineVector<BufferBinding, kInlineBufferBindings> buffers;
+  InlineVector<BytesBinding, 1> bytes;
   // With a buffer in indirectThreadgroups the dispatch runs the grid it
   // holds, which its writer keeps within threadgroups.
   DispatchSize threadgroups;

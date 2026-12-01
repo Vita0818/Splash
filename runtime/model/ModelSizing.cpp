@@ -108,7 +108,8 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
       },
       descriptor.target);
   result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
-  if (descriptor.hasVision()) result.loadedBytes += visionImageBytes(descriptor.vision);
+  if (descriptor.hasVision() && !inklingVisionOnDemand(descriptor))
+    result.loadedBytes += visionImageBytes(descriptor.vision);
   return result;
 }
 

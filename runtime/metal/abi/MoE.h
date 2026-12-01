@@ -41,6 +41,15 @@ struct MoeBiasedRouteParams {
 static_assert(sizeof(MoeBiasedRouteParams) == 20,
               "biased MoE routing parameters are 20 bytes on both sides");
 
+struct MoeCachedRouteParams {
+  MoeBiasedRouteParams model;
+  float miss_penalty;
+  uint32_t protected_ranks;
+};
+
+static_assert(sizeof(MoeCachedRouteParams) == 28,
+              "cache-aware MoE routing parameters are 28 bytes on both sides");
+
 // Every row carries top_k routed experts followed by the slices of the shared
 // expert, ids `experts` on, whose routing weight is the sigmoid of the
 // block's scalar gate or 1 (ops::MoeShape). Routes are sorted by expert into
@@ -278,7 +287,7 @@ struct MoeExpertLoadParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t source_planes;
-  uint32_t reserved;
+  uint32_t first_projection;
 };
 
 static_assert(sizeof(MoeExpertLoadParams) == 184,

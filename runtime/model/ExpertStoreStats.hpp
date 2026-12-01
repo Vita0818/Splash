@@ -30,6 +30,8 @@ struct ExpertStoreStats final {
   // The chunks given back while memory was short, and taken back after.
   uint64_t shrinks = 0;
   uint64_t regrows = 0;
+  uint64_t splitPrefillLoads = 0;
+  uint64_t splitPrefillDownBytes = 0;
   // The bytes releaseAboveFloor() would give back next and growTowardCap()
   // would take: zero at the floor and at the cap, while released and after
   // a failed load.

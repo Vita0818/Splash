@@ -408,7 +408,7 @@ void Inkling2LoopTarget::addConvolution(const PrefillStep &step, uint32_t applic
 // the same bits in one dispatch fewer an application. The convolution of a
 // prompt's rows, which may outnumber a threadgroup's and write the states
 // after them, stays a dispatch of its own.
-void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t application) const {
+void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t application, bool loadedGateUpDone) const {
   const Inkling2LoopLayerWeights &layer = weights_.layers[schedule_.weightLayer(application)];
   const ops::ShortConvBuffers convolution{.input = step.buffers.attentionOutput,
                                           .taps = layer.ffnConvolution,
@@ -431,7 +431,7 @@ void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t applicati
     ops::MoE::addRouted(step.graph, step.ffn, layer.ffn, *step.moe, &combined);
     return;
   }
-  ops::MoE::addRouted(step.graph, step.ffn, layer.ffn, *step.moe);
+  ops::MoE::addRouted(step.graph, step.ffn, layer.ffn, *step.moe, nullptr, loadedGateUpDone);
   addConvolution(step, application, Inkling2LoopConvolution::Ffn, convolution, shape,
                  ops::ShortConvOutput::RoundedSum);
 }

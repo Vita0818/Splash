@@ -6,6 +6,8 @@
 #include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 
@@ -35,11 +37,14 @@ template <class T> constexpr uint64_t bytesFor(uint64_t elements) noexcept { ret
 // residual, which a layer's FFN reads after the group's load of the layer's
 // experts (QwenTarget::addPrefillLayers). The rest a chunk uses within its
 // part of a layer, one chunk after another.
+enum class ScratchPhase : size_t { Shared, Gate, Attention, Count };
+
 struct Tensor final {
   metal::MetalBuffer Inkling2LoopScratch::*field;
   uint64_t rowBytes;
   uint64_t fixedBytes;
   bool carried;
+  ScratchPhase phase = ScratchPhase::Shared;
 };
 
 // A prefill chunk's or a decode step's tensors. A prompt chunk's attention
@@ -62,20 +67,21 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, const Inkling2LoopShape
       {&Inkling2LoopScratch::stack, bytesFor<uint16_t>(schedule.stackPlanes() * hidden), 0, true},
       {&Inkling2LoopScratch::previous, bytesFor<uint16_t>(schedule.previousPlanes() * hidden), 0, true},
       {&Inkling2LoopScratch::residual, bytesFor<float>(hidden), 0, true},
-      {&Inkling2LoopScratch::mixed, bytesFor<float>(kMixerQueries * hidden), 0, false},
+      {&Inkling2LoopScratch::mixed, bytesFor<float>(kMixerQueries * hidden), 0, false, ScratchPhase::Gate},
+      // The FFN gate reads these messages again after attention.
       {&Inkling2LoopScratch::messages, bytesFor<float>(kMessages * hidden), 0, false},
       {&Inkling2LoopScratch::keyInput, bytesFor<uint16_t>(hidden), 0, false},
       {&Inkling2LoopScratch::valueInput, bytesFor<uint16_t>(hidden), 0, false},
-      {&Inkling2LoopScratch::keys, bytesFor<uint16_t>(kv), 0, false},
-      {&Inkling2LoopScratch::values, bytesFor<uint16_t>(kv), 0, false},
-      {&Inkling2LoopScratch::keyTaps, bytesFor<uint16_t>(taps), 0, false},
-      {&Inkling2LoopScratch::valueTaps, bytesFor<uint16_t>(taps), 0, false},
-      {&Inkling2LoopScratch::convolvedKeys, bytesFor<uint16_t>(kv), 0, false},
-      {&Inkling2LoopScratch::convolvedValues, bytesFor<uint16_t>(kv), 0, false},
-      {&Inkling2LoopScratch::gateConcat, bytesFor<uint16_t>(2 * hidden), 0, false},
-      {&Inkling2LoopScratch::gateLow, bytesFor<uint16_t>(kMixerQueries * shape.gateRank), 0, false},
-      {&Inkling2LoopScratch::gateForget, bytesFor<float>((decode ? kMixerQueries : 1) * hidden), 0, false},
-      {&Inkling2LoopScratch::gateGain, bytesFor<float>(hidden), 0, false},
+      {&Inkling2LoopScratch::keys, bytesFor<uint16_t>(kv), 0, false, ScratchPhase::Attention},
+      {&Inkling2LoopScratch::values, bytesFor<uint16_t>(kv), 0, false, ScratchPhase::Attention},
+      {&Inkling2LoopScratch::keyTaps, bytesFor<uint16_t>(taps), 0, false, ScratchPhase::Attention},
+      {&Inkling2LoopScratch::valueTaps, bytesFor<uint16_t>(taps), 0, false, ScratchPhase::Attention},
+      {&Inkling2LoopScratch::convolvedKeys, bytesFor<uint16_t>(kv), 0, false, ScratchPhase::Attention},
+      {&Inkling2LoopScratch::convolvedValues, bytesFor<uint16_t>(kv), 0, false, ScratchPhase::Attention},
+      {&Inkling2LoopScratch::gateConcat, bytesFor<uint16_t>(2 * hidden), 0, false, ScratchPhase::Gate},
+      {&Inkling2LoopScratch::gateLow, bytesFor<uint16_t>(kMixerQueries * shape.gateRank), 0, false, ScratchPhase::Gate},
+      {&Inkling2LoopScratch::gateForget, bytesFor<float>((decode ? kMixerQueries : 1) * hidden), 0, false, ScratchPhase::Gate},
+      {&Inkling2LoopScratch::gateGain, bytesFor<float>(hidden), 0, false, ScratchPhase::Gate},
       {&Inkling2LoopScratch::gateCounters, 0, ops::MessageGate::kCountersBytes, false},
       {&Inkling2LoopScratch::zeros, bytesFor<uint16_t>(hidden), 0, false},
   };
@@ -89,9 +95,9 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, const Inkling2LoopShape
     result.push_back({&Inkling2LoopScratch::attentionCounters, 0, ops::RelativeAttention::kCountersBytes, false});
   } else {
     result.push_back({&Inkling2LoopScratch::relativeStates, bytesFor<float>(relative),
-                      bytesFor<float>(stagedLaneRows * relative), false});
+                      bytesFor<float>(stagedLaneRows * relative), false, ScratchPhase::Attention});
     result.push_back({&Inkling2LoopScratch::rowSinks, bytesFor<float>(g.attentionQueryHeads),
-                      bytesFor<float>(stagedLaneRows * g.attentionQueryHeads), false});
+                      bytesFor<float>(stagedLaneRows * g.attentionQueryHeads), false, ScratchPhase::Attention});
   }
   return result;
 }
@@ -102,15 +108,37 @@ uint32_t stepRows(const QwenTargetGeometry &g, bool decode) {
   return decode ? decodeStorageRows(g.lanes) : kChunkRows;
 }
 
-// The tensors placed one after another, a carried one's once per chunk.
+// Gate scratch is used to build mixer inputs, then by the FFN after
+// attention. The attention's temporary keys, values and relative staging
+// are dead at both gates. Their regions can overlap in prefill, where a
+// chunk executes those phases on the same graph before the next chunk
+// enters the layer. Carried rows and the normalized mixer inputs must
+// occupy separate storage.
 std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const Inkling2LoopShape &shape, bool decode,
                                              uint32_t chunks, uint64_t &bytes) {
+  const auto list = tensors(g, shape, decode);
+  constexpr auto shared = static_cast<size_t>(ScratchPhase::Shared);
+  constexpr auto gate = static_cast<size_t>(ScratchPhase::Gate);
+  constexpr auto attention = static_cast<size_t>(ScratchPhase::Attention);
+  const auto phaseOf = [decode](const Tensor &tensor) {
+    return static_cast<size_t>(decode ? ScratchPhase::Shared : tensor.phase);
+  };
+  const auto sizeOf = [&](const Tensor &tensor) {
+    return alignUp(bytesOf(tensor, stepRows(g, decode))) * (tensor.carried && !decode ? chunks : 1);
+  };
+  uint64_t sharedBytes = 0;
+  for (const Tensor &tensor : list)
+    if (phaseOf(tensor) == shared) sharedBytes += sizeOf(tensor);
+
   std::vector<Inkling2LoopSteps::Placed> placed;
-  bytes = 0;
-  for (const Tensor &tensor : tensors(g, shape, decode)) {
-    placed.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, bytes});
-    bytes += alignUp(bytesOf(tensor, stepRows(g, decode))) * (tensor.carried && !decode ? chunks : 1);
+  placed.reserve(list.size());
+  std::array<uint64_t, static_cast<size_t>(ScratchPhase::Count)> cursor{0, sharedBytes, sharedBytes};
+  for (const Tensor &tensor : list) {
+    const size_t phase = phaseOf(tensor);
+    placed.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor[phase]});
+    cursor[phase] += sizeOf(tensor);
   }
+  bytes = std::max({cursor[shared], cursor[gate], cursor[attention]});
   return placed;
 }
 

@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -16,6 +19,26 @@
 #include <vector>
 
 namespace splash::ops {
+
+const MoeCacheRouting &inklingCacheRouting() noexcept {
+  static const MoeCacheRouting config = [] {
+    MoeCacheRouting result;
+    if (const char *value = std::getenv("SPLASH_INKLING_ROUTE_BIAS")) {
+      char *end = nullptr;
+      const float penalty = std::strtof(value, &end);
+      if (end != value && !*end && std::isfinite(penalty) && penalty > 0.0f) result.missPenalty = penalty;
+    }
+    if (const char *value = std::getenv("SPLASH_INKLING_ROUTE_PROTECT")) {
+      char *end = nullptr;
+      const unsigned long ranks = std::strtoul(value, &end, 10);
+      if (end != value && !*end && ranks <= std::numeric_limits<uint32_t>::max())
+        result.protectedRanks = static_cast<uint32_t>(ranks);
+    }
+    return result;
+  }();
+  return config;
+}
+
 namespace {
 
 // A GGUF tensor of output x input weights, of a GGUF_FMT_* format unless
@@ -134,8 +157,11 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
 // groupedInput to expertIntermediate, then down to expertOutput
 // (moe_expert_gguf_m<rows>_down), each times its experts' scales
 // (BlockMoeWeights::expertScales).
+enum class ExpertProjections { Both, GateUp, Down };
+
 void addExperts(metal::CommandGraph &graph, const MoeScratch &scratch, const BlockMoeWeights &weights,
-                const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group, uint32_t range) {
+                const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group, uint32_t range,
+                ExpertProjections projections = ExpertProjections::Both) {
   const MoeShape shape = plan.shape();
   const uint32_t tiles = plan.maximumTiles();
   const std::string kernel = "moe_expert_gguf_m" + std::to_string(plan.tileRows());
@@ -160,19 +186,22 @@ void addExperts(metal::CommandGraph &graph, const MoeScratch &scratch, const Blo
                                                                     slots, slots)};
   };
   const BlockExpertProjection gate = sharedOf(weights.gate), up = sharedOf(weights.up), down = sharedOf(weights.down);
-  // One pair table where gate and up share their formats, one each otherwise.
-  const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
-  const std::string activation(compiledRouting(shape).activationSuffix);
-  graph.add(kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
-            {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
-             gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
-             up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
-             scratch.expertIntermediate, slots, weights.expertScales},
-            MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
-                                up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range},
-            {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS, 1, 1});
-  graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
-  graph.addresses(weights.chunks.planes());
+  if (projections != ExpertProjections::Down) {
+    // One pair table where gate and up share their formats, one each otherwise.
+    const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
+    const std::string activation(compiledRouting(shape).activationSuffix);
+    graph.add(kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
+              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
+               gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
+               up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
+               scratch.expertIntermediate, slots, weights.expertScales},
+              MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
+                                  up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range},
+              {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS, 1, 1});
+    graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
+    graph.addresses(weights.chunks.planes());
+  }
+  if (projections == ExpertProjections::GateUp) return;
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
   graph.add(kernel + "_down" + slices,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
@@ -312,7 +341,8 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   group.lanes = lanes;
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().ggufRouterTile);
+                 plan.configuration().ggufRouterTile,
+                 buffers.lanes && weights.stream ? weights.slotTable : metal::MetalBuffer{});
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count: a one-lane 35B decode step fills a median of
   // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at
@@ -343,10 +373,11 @@ void MoE::addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
 // and passes over every expert. Then the combine.
 void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                     const BlockMoeWeights &weights, const MoePlan &plan,
-                    const MoeCombineConvolution *convolution) {
+                    const MoeCombineConvolution *convolution, bool loadedGateUpDone) {
   const MoeGroupParams group = groupParams(plan, weights);
   if (weights.stream) {
-    addExperts(graph, buffers.scratch, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
+    addExperts(graph, buffers.scratch, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED,
+               loadedGateUpDone ? ExpertProjections::Down : ExpertProjections::Both);
   } else if (plan.configuration().int8Passes) {
     addInt8Experts(graph, buffers, weights, plan);
   } else {
@@ -354,6 +385,13 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
     addExperts(graph, buffers.scratch, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
   }
   addCombine(graph, buffers, plan, convolution);
+}
+
+void MoE::addLoadedGateUp(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                           const BlockMoeWeights &weights, const MoePlan &plan) {
+  if (!weights.stream || buffers.lanes) throw std::invalid_argument("split gate/up requires streamed prefill");
+  addExperts(graph, buffers.scratch, weights, weights.loadSlotTable, plan, groupParams(plan, weights),
+             MOE_TILES_LOADED, ExpertProjections::GateUp);
 }
 
 void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &combine,
@@ -384,7 +422,8 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatTile routerTile) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatTile routerTile,
+                    const metal::MetalBuffer &slotTable) {
   // The router's fp32 scores, in the format its checkpoint holds it
   // (BlockMoeWeights), in rows of routerWidth() expert slots, as the select
   // kernel of that width reads, which weights gated shared slices by the
@@ -394,8 +433,15 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
-    graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},
-              {rows, 1, 1}, {width, 1, 1});
+    const MoeBiasedRouteParams model{route, shape.routedScale};
+    const MoeCacheRouting &policy = inklingCacheRouting();
+    if (slotTable && policy.enabled(shape.expertsPerToken)) {
+      graph.add(select + "_cached", {scores, selectionBias, selected, routingWeights, slotTable},
+                MoeCachedRouteParams{model, policy.missPenalty, policy.protectedRanks},
+                {rows, 1, 1}, {width, 1, 1});
+    } else {
+      graph.add(select, {scores, selectionBias, selected, routingWeights}, model, {rows, 1, 1}, {width, 1, 1});
+    }
     return;
   }
   std::vector<metal::MetalBuffer> bindings{scores};
@@ -416,14 +462,17 @@ uint32_t MoE::expertLoadGroups(const MoeExpertLoadParams &params) noexcept {
 void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,
                         const ExpertChunks &chunks, const metal::MetalBuffer &slots,
                         const metal::MetalBuffer &sources, const MoeExpertLoadParams &params, uint32_t jobs,
-                        const metal::IndirectGrid &grid) {
+                        const metal::IndirectGrid &grid, uint32_t firstProjection, uint32_t projections) {
+  if (!projections || firstProjection >= 3 || projections > 3 - firstProjection)
+    throw std::invalid_argument("invalid MoE expert projection range");
   if (chunks.empty()) throw std::invalid_argument("MoE expert chunks have no slots");
   if (params.source_planes != 1 && params.source_planes != 3)
     throw std::invalid_argument("a MoE expert load's jobs name 1 or 3 staged planes a projection");
   MoeExpertLoadParams load = params;
   load.floor_slots = chunks.floorSlots();
   load.chunk_slots = chunks.chunkSlots();
-  graph.add("moe_expert_load", {staging, slots, sources}, load, {expertLoadGroups(params), jobs, 3}, grid,
+  load.first_projection = firstProjection;
+  graph.add("moe_expert_load", {staging, slots, sources}, load, {expertLoadGroups(params), jobs, projections}, grid,
             {MOE_EXPERT_LOAD_THREADS, 1, 1});
   graph.addresses(chunks.planes(), true);
 }

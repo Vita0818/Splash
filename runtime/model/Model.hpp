@@ -824,6 +824,10 @@ struct ModelTelemetry final {
   // inside an image, and every image's rows anything holds, each counted
   // once.
   uint64_t visionArenaBytes = 0;
+  uint64_t visionWeightsBytes = 0;
+  uint64_t visionOnDemandBytes = 0;
+  uint64_t visionWeightRestores = 0;
+  uint64_t visionWeightReleases = 0;
   uint64_t embeddingCacheBytes = 0;
   uint64_t stateHeldImageBytes = 0;
   uint64_t imageRowsBytes = 0;

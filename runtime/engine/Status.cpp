@@ -207,6 +207,9 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
         .field("slots", experts->slots)
         .field("experts", experts->experts)
         .field("resident", experts->resident);
+    if (experts->splitPrefillLoads)
+      w.field("split_prefill_loads", experts->splitPrefillLoads)
+          .field("split_prefill_down_bytes", experts->splitPrefillDownBytes);
     for (size_t use = 0; use < std::size(kStreamedUses); ++use) {
       const model::ExpertStoreStats::Use &counters = experts->uses[use];
       w.object(kStreamedUses[use], [&] {
@@ -433,6 +436,10 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
           .field("block_tokens", kv::kPageTokens)
           .key("rope_scaling");
       writeRopeScaling(w, cacheIdentity.ropeScaling);
+      if (const auto policy = cacheIdentity.inklingCacheRouting; policy.missPenalty > 0.0f)
+        w.object("inkling_cache_routing", [&] {
+          w.field("miss_logit_penalty", policy.missPenalty).field("protected_ranks", policy.protectedRanks);
+        });
     });
     w.object("kv", [&] {
       w.field("target_model_sha256", cacheIdentity.targetModelSha256)
@@ -833,6 +840,11 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("cached_bytes", executorTelemetry.embeddingCacheBytes)
           .field("state_held_bytes", executorTelemetry.stateHeldImageBytes)
           .field("rows_bytes", executorTelemetry.imageRowsBytes);
+      if (executorTelemetry.visionOnDemandBytes)
+        w.field("weights_bytes", executorTelemetry.visionWeightsBytes)
+            .field("on_demand_weights_bytes", executorTelemetry.visionOnDemandBytes)
+            .field("weight_restores", executorTelemetry.visionWeightRestores)
+            .field("weight_releases", executorTelemetry.visionWeightReleases);
     });
     w.key("scheduler");
     writeScheduler(w, core, plan.breakdown().maximumBatchWidth);

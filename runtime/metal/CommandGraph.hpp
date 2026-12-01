@@ -2,6 +2,8 @@
 
 #include "MetalBackend.hpp"
 
+#include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -17,6 +19,10 @@
 
 namespace splash::metal {
 
+using BufferList = InlineVector<MetalBuffer, kInlineBufferBindings>;
+template <class Buffers>
+concept BufferVector = std::same_as<std::remove_cvref_t<Buffers>, std::vector<MetalBuffer>>;
+
 // An ordered dispatch list for one command, with the event steps that order
 // it against another agent or the CPU (EventStep); MetalBackend splits a
 // command into Metal command buffers at its event signals and host steps.
@@ -28,39 +34,60 @@ public:
   static constexpr uint32_t kDefaultThreads = 256;
 
   CommandGraph() = default;
-  // Dispatches point into payloads_; a copy would keep pointing at the source.
+  explicit CommandGraph(size_t expectedDispatches) { dispatches_.reserve(expectedDispatches); }
+  // Dispatch parameters point into owned chunks. A move preserves their addresses.
   CommandGraph(const CommandGraph &) = delete;
   CommandGraph &operator=(const CommandGraph &) = delete;
   CommandGraph(CommandGraph &&) noexcept = default;
   CommandGraph &operator=(CommandGraph &&) noexcept = default;
 
-  void add(std::string pipeline, std::vector<MetalBuffer> buffers,
+  void add(std::string pipeline, BufferList buffers,
            DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
     push(std::move(pipeline), std::move(buffers), groups, threads);
   }
 
   template <class Params>
-  void add(std::string pipeline, std::vector<MetalBuffer> buffers,
+  void add(std::string pipeline, BufferList buffers,
            const Params &params, DispatchSize groups,
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
     static_assert(std::is_trivially_copyable_v<Params>,
                   "dispatch parameters must be plain data");
-    payloads_.emplace_back(sizeof(Params));
-    std::memcpy(payloads_.back().data(), &params, sizeof(Params));
+    static_assert(alignof(Params) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+    void *payload = storePayload(sizeof(Params), alignof(Params));
+    std::memcpy(payload, &params, sizeof(Params));
     ComputeDispatch &dispatch =
         push(std::move(pipeline), std::move(buffers), groups, threads);
     dispatch.bytes.push_back({static_cast<uint32_t>(dispatch.buffers.size()),
-                              payloads_.back().data(), sizeof(Params)});
+                              payload, sizeof(Params)});
   }
 
   // A dispatch of the grid in `grid`, which an earlier dispatch writes
   // within `groups` (ComputeDispatch::indirectThreadgroups).
   template <class Params>
-  void add(std::string pipeline, std::vector<MetalBuffer> buffers,
+  void add(std::string pipeline, BufferList buffers,
            const Params &params, DispatchSize groups, IndirectGrid grid,
            DispatchSize threads) {
     add(std::move(pipeline), std::move(buffers), params, groups, threads);
     dispatches_.back().indirectThreadgroups = std::move(grid);
+  }
+
+  // Accept a computed vector without making braced lists allocate one.
+  template <BufferVector Buffers>
+  void add(std::string pipeline, Buffers &&buffers, DispatchSize groups,
+           DispatchSize threads = {kDefaultThreads, 1, 1}) {
+    add(std::move(pipeline), takeBuffers(std::forward<Buffers>(buffers)), groups, threads);
+  }
+
+  template <BufferVector Buffers, class Params>
+  void add(std::string pipeline, Buffers &&buffers, const Params &params, DispatchSize groups,
+           DispatchSize threads = {kDefaultThreads, 1, 1}) {
+    add(std::move(pipeline), takeBuffers(std::forward<Buffers>(buffers)), params, groups, threads);
+  }
+
+  template <BufferVector Buffers, class Params>
+  void add(std::string pipeline, Buffers &&buffers, const Params &params, DispatchSize groups, IndirectGrid grid,
+           DispatchSize threads) {
+    add(std::move(pipeline), takeBuffers(std::forward<Buffers>(buffers)), params, groups, std::move(grid), threads);
   }
 
   // Gives the last dispatch the GPU addresses of `buffers` as a table at the
@@ -119,9 +146,18 @@ public:
   }
 
 private:
-  ComputeDispatch &push(std::string pipeline, std::vector<MetalBuffer> buffers,
-                        DispatchSize groups, DispatchSize threads) {
-    ComputeDispatch dispatch;
+  template <BufferVector Buffers> static BufferList takeBuffers(Buffers &&buffers) {
+    BufferList result;
+    result.reserve(buffers.size());
+    for (auto &buffer : buffers) {
+      if constexpr (std::is_lvalue_reference_v<Buffers>) result.push_back(buffer);
+      else result.push_back(std::move(buffer));
+    }
+    return result;
+  }
+
+  ComputeDispatch &push(std::string pipeline, BufferList &&buffers, DispatchSize groups, DispatchSize threads) {
+    ComputeDispatch &dispatch = dispatches_.emplace_back();
     dispatch.pipelineName = std::move(pipeline);
     dispatch.threadgroups = groups;
     dispatch.threadsPerThreadgroup = threads;
@@ -129,15 +165,29 @@ private:
     for (uint32_t index = 0; index < buffers.size(); ++index) {
       dispatch.buffers.push_back({index, std::move(buffers[index])});
     }
-    dispatches_.push_back(std::move(dispatch));
-    return dispatches_.back();
+    return dispatch;
+  }
+
+  void *storePayload(size_t size, size_t alignment) {
+    constexpr size_t kPayloadChunkBytes = 16 * 1024;
+    size_t offset = (payloadUsed_ + alignment - 1) & ~(alignment - 1);
+    if (payloadChunks_.empty() || offset > payloadChunkBytes_ || size > payloadChunkBytes_ - offset) {
+      const size_t capacity = std::max(kPayloadChunkBytes, size);
+      payloadChunks_.push_back(std::make_unique_for_overwrite<std::byte[]>(capacity));
+      payloadChunkBytes_ = capacity;
+      offset = 0;
+    }
+    payloadUsed_ = offset + size;
+    return payloadChunks_.back().get() + offset;
   }
 
   void step(SharedEvent event, uint64_t value, EventStep::Kind kind) {
     events_.push_back({dispatches_.size(), std::move(event), value, kind});
   }
 
-  std::deque<std::vector<std::byte>> payloads_;
+  std::vector<std::unique_ptr<std::byte[]>> payloadChunks_;
+  size_t payloadUsed_ = 0;
+  size_t payloadChunkBytes_ = 0;
   std::vector<ComputeDispatch> dispatches_;
   std::vector<EventStep> events_;
 };

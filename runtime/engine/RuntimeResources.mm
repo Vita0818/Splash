@@ -17,6 +17,7 @@
 #import <Foundation/Foundation.h>
 
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -482,7 +483,7 @@ std::array<uint8_t, 32> parseSha256(std::string_view value) {
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
       !loaded.draft.actualAllocatedBytes ||
-      (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
+      (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes && !loaded.onDemandVisionBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
     throw std::invalid_argument(
@@ -580,6 +581,9 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
               << ' ' << rope.originalContextTokens << '\n';
+  if (identity.inklingCacheRouting.missPenalty > 0.0f)
+    canonical << "inkling-route-cache " << std::bit_cast<uint32_t>(identity.inklingCacheRouting.missPenalty)
+              << ' ' << identity.inklingCacheRouting.protectedRanks << '\n';
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -1136,6 +1140,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         loaded.manifestFingerprintSha256,
         loaded.targetManifestFingerprint(), config.buildId,
         loaded.targetKvLayout(config.kvFormat), loaded.descriptor.ropeScaling);
+    if (const auto *inkling = std::get_if<model::Inkling2LoopWeights>(&loaded.target);
+        inkling && loaded.expertStore() && ops::inklingCacheRouting().enabled(inkling->layout.expertsPerToken))
+      cacheIdentity.inklingCacheRouting = ops::inklingCacheRouting();
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
                                 error.what(),

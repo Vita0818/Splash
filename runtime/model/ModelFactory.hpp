@@ -58,6 +58,9 @@ struct LoadedModel final {
   ModelDescriptor descriptor;
   // The memory of every image the weights below are views of.
   std::shared_ptr<WeightImages> images;
+  // Inkling's optional tower uses its own backing so text can run without it.
+  std::shared_ptr<WeightImages> visionImages;
+  uint64_t onDemandVisionBytes = 0;
   TargetWeights target;
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
@@ -172,6 +175,8 @@ void requireCompatibleModel(const LoadedModel &model);
                                                              const ModelDescriptor &descriptor);
 // The vision role written by `loader`; empty weights for a model without
 // vision (no loader).
+[[nodiscard]] bool inklingVisionOnDemand(const ModelDescriptor &descriptor) noexcept;
+
 [[nodiscard]] VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
                                                    const VisionLoader *loader);
 

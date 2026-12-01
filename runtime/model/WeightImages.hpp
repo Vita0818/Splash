@@ -89,6 +89,10 @@ public:
   // Ends the write of the last image it took back, then takes back the next
   // and starts writing it on a thread of its own.
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
+  // For a vision request whose lane admission already covers these buffers.
+  // Requires the engine to be between commands. If an image fails to load,
+  // all buffers return to their released state.
+  void restoreWithinAdmission();
   [[nodiscard]] bool writing() const noexcept override;
   // The writes restore() starts from then on call `notifier` on their thread
   // as they end.

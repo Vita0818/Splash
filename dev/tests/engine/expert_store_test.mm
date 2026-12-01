@@ -604,11 +604,18 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
       CommandGraph graph;
       for (size_t step = 0; step < steps.size(); ++step)
         MoE::addRouting(graph, steps[step].moe, streamed[block], plans[step].plan);
-      store.addLoad(graph, parts, block,
-                    [&] { MoE::addResident(graph, steps[0].moe, streamed[block], plans[0].plan); });
+      const auto resident = [&] { MoE::addResident(graph, steps[0].moe, streamed[block], plans[0].plan); };
+      const uint32_t rows = kRows[0] + kRows[1] + kRows[2];
+      const bool split = store.overlapsPrefill(rows);
+      if (split)
+        store.addSplitPrefill(graph, parts, block, std::nullopt, resident, [&] {
+          MoE::addLoadedGateUp(graph, steps[0].moe, streamed[block], plans[0].plan);
+        });
+      else
+        store.addLoad(graph, parts, block, resident);
       for (size_t step = 0; step < steps.size(); ++step) {
         if (step) MoE::addResident(graph, steps[step].moe, streamed[block], plans[step].plan);
-        MoE::addRouted(graph, steps[step].moe, streamed[block], plans[step].plan);
+        MoE::addRouted(graph, steps[step].moe, streamed[block], plans[step].plan, nullptr, split && !step);
       }
       static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
       for (size_t step = 0; step < steps.size(); ++step) {
@@ -622,7 +629,11 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
         }
       }
       const ExpertStoreStats::Use &use = store.stats().uses[0];
-      const uint32_t rounds = loadSteps(shape, kRows[0] + kRows[1] + kRows[2], block == 0);
+      const uint32_t rounds = split ? 2u + (block == 0) : loadSteps(shape, rows, block == 0);
+      if (split && (!store.stats().splitPrefillLoads || !store.stats().splitPrefillDownBytes)) {
+        printf("  %s: the split prefill reported no completed down-weight phase FAIL\n", fmtName(f));
+        ++failures;
+      }
       if (use.loads != used.loads + 1 || use.pickup.count != used.pickup.count + rounds) {
         printf("  %s: a union load counted %llu loads in %llu host steps, not %u FAIL\n", fmtName(f),
                (unsigned long long)(use.loads - used.loads),

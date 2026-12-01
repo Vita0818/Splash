@@ -551,6 +551,8 @@ struct Runtime::Impl {
   std::vector<std::weak_ptr<const HeldState>> stateHolds;
   std::array<PageTableBinding, kLaneCount> pageTableBindings{};
   ModelTelemetry counters;
+  std::array<size_t, 2> draftGraphSize{}, targetGraphSize{};
+  size_t maskedCommitGraphSize = 0;
   ops::Sampling sampling;
   std::unique_ptr<QwenTarget> targetModel;
   DFlashDraft draftModel;
@@ -626,6 +628,12 @@ struct Runtime::Impl {
     Impl &runtime_;
   };
 
+  [[nodiscard]] uint64_t residentVisionWeightBytes() const noexcept {
+    return model.visionImages
+               ? (model.visionImages->released() ? 0 : model.onDemandVisionBytes)
+               : model.vision.actualAllocatedBytes;
+  }
+
   // The vision arena as an elastic pool: the encoder goes whole once no
   // image waits for its encode and nothing else holds it, and the next start
   // that needs one builds it.
@@ -633,7 +641,7 @@ struct Runtime::Impl {
   public:
     explicit VisionArenaPool(Impl &runtime) noexcept : runtime_(runtime) {}
     [[nodiscard]] PoolState state() const override {
-      const uint64_t bytes = runtime_.vision ? runtime_.vision->arenaBytes() : 0;
+      const uint64_t bytes = currentBytes();
       const bool idle = releasable();
       return {.name = "vision_arena",
               .floorBytes = idle ? 0 : bytes,
@@ -644,15 +652,22 @@ struct Runtime::Impl {
     }
     uint64_t release(uint64_t bytes) override {
       if (!bytes || !releasable()) return 0;
-      const uint64_t arena = runtime_.vision->arenaBytes();
+      const uint64_t held = currentBytes();
       runtime_.vision.reset();
-      return arena;
+      runtime_.dropVisionWeights();
+      return held;
     }
     metal::AllocationResult grow(const metal::AllocationAdmission &) override { return {}; }
 
   private:
+    [[nodiscard]] uint64_t currentBytes() const noexcept {
+      const uint64_t arena = runtime_.vision ? runtime_.vision->arenaBytes() : 0;
+      return arena + (runtime_.model.visionImages ? runtime_.residentVisionWeightBytes() : 0);
+    }
+
     [[nodiscard]] bool releasable() const {
-      return runtime_.vision && runtime_.vision.use_count() == 1 && runtime_.visionIdle();
+      return currentBytes() && !runtime_.backend.commandInFlight() &&
+             (!runtime_.vision || runtime_.vision.use_count() == 1) && runtime_.visionIdle();
     }
 
     Impl &runtime_;
@@ -1081,10 +1096,13 @@ struct Runtime::Impl {
   struct VisionRollback final {
     Impl &runtime;
     std::shared_ptr<ops::ImageEncoder> previous;
+    bool hadWeights = runtime.residentVisionWeightBytes() != 0;
     bool committed = false;
     ~VisionRollback() {
-      if (!committed)
+      if (!committed) {
         runtime.vision = std::move(previous);
+        if (!hadWeights) runtime.releaseIdleVisionWeights();
+      }
     }
   };
 
@@ -1151,9 +1169,15 @@ struct Runtime::Impl {
         encodePatches && !(vision && vision->maximumPatches() >= encodePatches)
             ? ops::ImageEncoder::scratchBytes(model.vision.tensors.layout, encodePatches)
             : 0;
+    const bool restoreVision = encodePatches && model.visionImages && model.visionImages->released();
+    const uint64_t weightBytes = restoreVision ? model.onDemandVisionBytes : 0;
     std::shared_ptr<ops::ImageEncoder> encoder;
     const uint8_t *pixels = request.imagePixels.data();
     const auto allocate = [&] {
+      if (restoreVision) {
+        model.visionImages->restoreWithinAdmission();
+        ++counters.visionWeightRestores;
+      }
       if (encoderBytes) {
         encoder = ops::ImageEncoder::make(backend, model.vision.tensors, encodePatches);
       }
@@ -1171,9 +1195,16 @@ struct Runtime::Impl {
         pixels += pixelBytes(span);
       }
     };
-    StateAdmission admission = laneAdmission(
-        stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + bytes, allocate));
+    StateAdmission admission;
+    try {
+      admission = laneAdmission(
+          stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + bytes + weightBytes, allocate));
+    } catch (...) {
+      if (restoreVision) dropVisionWeights();
+      throw;
+    }
     if (!admission.granted()) {
+      if (restoreVision) dropVisionWeights();
       admission.held = std::make_shared<const Matched>(
           Matched{std::move(shared), encodePatches && !encoderBytes ? vision : nullptr});
       return admission;
@@ -1191,6 +1222,18 @@ struct Runtime::Impl {
       const std::shared_ptr<ImageRows> rows = entry.second.lock();
       return rows && !rows->encoded;
     });
+  }
+
+  void dropVisionWeights() {
+    if (model.visionImages && !model.visionImages->released()) {
+      model.visionImages->release();
+      ++counters.visionWeightReleases;
+    }
+  }
+
+  void releaseIdleVisionWeights() {
+    if (model.visionImages && !model.visionImages->released())
+      static_cast<void>(visionPool.release(model.onDemandVisionBytes));
   }
 
   // Encodes in `encodes` every image whose rows first appear in this chunk
@@ -3329,13 +3372,14 @@ struct Runtime::Impl {
           }
         }
 
-        CommandGraph target;
+        CommandGraph target(impl_.targetGraphSize[1]);
         const uint32_t width = static_cast<uint32_t>(lanes_.size());
         impl_.encodeBatchVerifyInput(target, step_,
                                      anchorPositions(std::span(entries).first(lanes_.size()), items_));
         impl_.encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                    impl_.decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step_.rows);
         impl_.encodeTargetDecodeForward(target, {entries.data(), lanes_.size()}, items_, step_, *reads_);
+        impl_.targetGraphSize[1] = target.dispatches().size();
         submit(target);
         stage_ = Stage::TargetForward;
       }
@@ -3374,9 +3418,10 @@ struct Runtime::Impl {
               impl_.uploadConstraintMasks(lane, entry.maskWords);
           }
 
-          CommandGraph commit;
+          CommandGraph commit(impl_.maskedCommitGraphSize);
           impl_.encodeVerifyCommit(commit, {entries.data(), lanes_.size()}, items_,
                                    {maximumRetained.data(), lanes_.size()}, step_);
+          impl_.maskedCommitGraphSize = commit.dispatches().size();
           submit(commit);
           stage_ = Stage::Commit;
         }
@@ -3535,6 +3580,7 @@ void Runtime::suspend(uint64_t requestId) {
   entry.promptComplete = false;
   entry.resident = false;
   impl_->releaseLeftStaging();
+  impl_->releaseIdleVisionWeights();
 }
 
 StateAdmission Runtime::resume(const ModelRequest &request) {
@@ -3673,8 +3719,9 @@ Runtime::prefill(const BatchPlan &plan, std::span<const ModelBatchItem> items) {
 std::unique_ptr<ModelBatchTicket>
 Runtime::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                 std::function<void()> completion) {
-  // The staging of a request that left while another command ran.
+  // Resources of a request that left while another command ran.
   impl_->releaseLeftStaging();
+  impl_->releaseIdleVisionWeights();
   switch (plan.kind) {
   case WorkKind::Prefill:
     return prefillAsync(plan, items, std::move(completion));
@@ -4078,7 +4125,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
-  CommandGraph draft;
+  CommandGraph draft(impl_->draftGraphSize[constrained]);
   // The draft's RoPE rows alone: the target's follow the layout the cycle's
   // selector writes (encodeBatchVerifyInput).
   impl_->addRopeTables(draft, {}, 0, impl_->decodeArena->batchSlice(DecodeTensor::DraftPositions, width),
@@ -4090,6 +4137,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   impl_->draftModel.addMaskRows(draft, impl_->decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width);
   impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
                                std::span(proposals).first(width), step, choice.floor);
+  impl_->draftGraphSize[constrained] = draft.dispatches().size();
   std::shared_ptr<SpilledKvReads> reads = impl_->decodeReads(items);
   // The weights it reads on demand and the spilled K/V its reads bring.
   WorkCount count({}, impl_->model.expertStore(), reads);
@@ -4112,13 +4160,14 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // above (prepareDecodeLane), before the draft's part goes. Where it cannot
   // be built the draft's part has run alone, which wrote the cycle's own
   // rows of the decode arena and nothing a lane keeps.
-  CommandGraph target;
+  CommandGraph target(impl_->targetGraphSize[0]);
   const auto targetPart = [&] {
     impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
     impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
     impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);
     impl_->encodeVerifyCommit(target, entries, items, {maximumRetained.data(), width}, step);
+    impl_->targetGraphSize[0] = target.dispatches().size();
     return target.command();
   };
 
@@ -4290,6 +4339,7 @@ void Runtime::end(uint64_t requestId) {
     impl_->releaseLane(found->second);
   impl_->requests.erase(found);
   impl_->releaseLeftStaging();
+  impl_->releaseIdleVisionWeights();
 }
 
 namespace {
@@ -4760,6 +4810,8 @@ ModelTelemetry Runtime::telemetry() const noexcept {
   result.idleDraftRings = impl_->states.idleRings();
   result.idleContextWindows = impl_->states.idleWindows();
   result.visionArenaBytes = impl_->vision ? impl_->vision->arenaBytes() : 0;
+  result.visionWeightsBytes = impl_->residentVisionWeightBytes();
+  result.visionOnDemandBytes = impl_->model.onDemandVisionBytes;
   result.embeddingCacheBytes = impl_->embeddingCacheBytes;
   result.verifyBudget = impl_->verifyBudget.has_value();
   result.stateHeldImageBytes = impl_->heldRowsBytes(false);

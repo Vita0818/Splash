@@ -706,13 +706,32 @@ protected:
         steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
       const ops::BlockMoeWeights *ffn = layers.moe(index);
       const bool streams = ffn && ffn->stream;
-      if (streams)
-        ffn->stream->addLoad(steps.front().graph, parts, ffn->streamBlock, [&] {
-          ops::MoE::addResident(steps.front().graph, steps.front().ffn, *ffn, *steps.front().moe);
-        });
+      bool split = false;
+      if (streams) {
+        Step &first = steps.front();
+        const auto resident = [&] { ops::MoE::addResident(first.graph, first.ffn, *ffn, *first.moe); };
+        std::optional<ops::MoeReadAhead> ahead;
+        if constexpr (requires { layers.moeReadAhead(index); }) ahead = layers.moeReadAhead(index);
+        if constexpr (requires { layers.addPrefillExperts(first, index, true); }) {
+          if (!first.decode) {
+            uint32_t rows = 0;
+            for (const Step &step : steps) rows += step.moe->rows();
+            split = ffn->stream->overlapsPrefill(rows);
+            if (split)
+              ffn->stream->addSplitPrefill(first.graph, parts, ffn->streamBlock, ahead, resident, [&] {
+                ops::MoE::addLoadedGateUp(first.graph, first.ffn, *ffn, *first.moe);
+              });
+          }
+        }
+        if (!split) ffn->stream->addLoad(first.graph, parts, ffn->streamBlock, resident, ahead);
+      }
       for (size_t at = 0; at < steps.size(); ++at) {
-        if (streams && at) ops::MoE::addResident(steps[at].graph, steps[at].ffn, *ffn, *steps[at].moe);
-        layers.addPrefillExperts(steps[at], index);
+        Step &step = steps[at];
+        if (streams && at) ops::MoE::addResident(step.graph, step.ffn, *ffn, *step.moe);
+        if constexpr (requires { layers.addPrefillExperts(step, index, true); })
+          layers.addPrefillExperts(step, index, split && !at);
+        else
+          layers.addPrefillExperts(step, index);
       }
     }
     std::vector<metal::MetalBuffer> outputs;

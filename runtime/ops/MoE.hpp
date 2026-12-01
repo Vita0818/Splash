@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -25,6 +26,18 @@ namespace splash::ops {
 // sigmoid(score) over the sum of theirs plus 1e-20, in fp32. A sigmoid
 // router selects by score as it would by sigmoid(score), which is monotonic.
 enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized };
+
+struct MoeCacheRouting final {
+  float missPenalty = 0.0f;
+  uint32_t protectedRanks = 4;
+  [[nodiscard]] bool enabled(uint32_t topK) const noexcept {
+    return missPenalty > 0.0f && protectedRanks < topK;
+  }
+};
+
+// Inkling defaults to exact routing. This opt-in policy applies to decode
+// of streamed experts only, and never changes the weight of a chosen route.
+[[nodiscard]] const MoeCacheRouting &inklingCacheRouting() noexcept;
 
 // The routings the MoE kernels compile (kernels/shared/moe.metal,
 // kernels/shared/moe_gguf.metal):
@@ -279,6 +292,15 @@ struct MoeLoadPart final {
   const MoePlan *plan = nullptr;
 };
 
+// The next physical block this execution will use. A loop restart can read
+// all its missing experts ahead without using the current block's input to
+// predict their routes.
+struct MoeReadAhead final {
+  uint32_t block;
+  bool predictRoutes = true;
+  bool operator==(const MoeReadAhead &) const = default;
+};
+
 // Routed experts that stream into the slots of a store (model::ExpertStore),
 // which owns the blocks' slot tables. addLoad adds, after the grouping of
 // block `block`'s steps `parts` and before the expert passes that read the
@@ -293,7 +315,12 @@ class MoeExpertStream {
 public:
   virtual ~MoeExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, std::span<const MoeLoadPart> parts, uint32_t block,
-                       const std::function<void()> &beside = {}) const = 0;
+                       const std::function<void()> &beside = {},
+                       std::optional<MoeReadAhead> readAhead = std::nullopt) const = 0;
+  [[nodiscard]] virtual bool overlapsPrefill(uint32_t rows) const noexcept = 0;
+  virtual void addSplitPrefill(metal::CommandGraph &graph, std::span<const MoeLoadPart> parts, uint32_t block,
+                               std::optional<MoeReadAhead> readAhead, const std::function<void()> &resident,
+                               const std::function<void()> &gateUp) const = 0;
 };
 
 // The tiles of a step's routes, sorted by expert into tiles of at most
@@ -504,7 +531,9 @@ struct MoE final {
                           const BlockMoeWeights &weights, const MoePlan &plan);
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const BlockMoeWeights &weights, const MoePlan &plan,
-                        const MoeCombineConvolution *convolution = nullptr);
+                        const MoeCombineConvolution *convolution = nullptr, bool loadedGateUpDone = false);
+  static void addLoadedGateUp(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                              const BlockMoeWeights &weights, const MoePlan &plan);
   // A combine (`combine`, its rows the step's) running a verify step's
   // convolution of its rows (`convolution`, ShortConvolution::verifyParams'),
   // in one dispatch (moe_combine_convolution): the bits the combine into
@@ -527,7 +556,7 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile);
+                        MoeShape shape, FloatTile routerTile, const metal::MetalBuffer &slotTable = {});
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s
@@ -541,7 +570,8 @@ struct MoE final {
   static void addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,
                             const ExpertChunks &chunks, const metal::MetalBuffer &slots,
                             const metal::MetalBuffer &sources, const MoeExpertLoadParams &params, uint32_t jobs,
-                            const metal::IndirectGrid &grid);
+                            const metal::IndirectGrid &grid, uint32_t firstProjection = 0,
+                            uint32_t projections = 3);
   // The threadgroups that repack one job's largest projection.
   [[nodiscard]] static uint32_t expertLoadGroups(const MoeExpertLoadParams &params) noexcept;
 };
