@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+DESK_EXECUTABLES=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+HERE=$(CDPATH= cd -- "$DESK_EXECUTABLES/../Resources" && pwd -P)
+DESK_WINDOW="$DESK_EXECUTABLES/TernionDeskWindow"
+ENGINE=${TERNION_ENGINE:-"$HOME/Documents/Codex/2026-11-21/b/work/ternion-unified/build/portable/ternion"}
+RUNTIME=$(dirname "$ENGINE")/python/bin/python3
+DATA="$HOME/Library/Application Support/Ternion Desk"
+cd "$HERE"
+alert() {
+    "$DESK_WINDOW" --error "$1" >/dev/null 2>&1 || :
+}
+if [ ! -x "$ENGINE" ] || [ ! -x "$RUNTIME" ]; then
+    alert "The existing Ternion portable runtime was not found at $ENGINE. Restore it or start the app with TERNION_ENGINE set."
+    exit 1
+fi
+umask 077
+mkdir -p "$DATA"
+TMP=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/ternion-desk.XXXXXXXX")
+PID=
+cleanup() {
+    if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || :; wait "$PID" 2>/dev/null || :; fi
+    /bin/rm -f "$TMP/session" "$TMP/session.tmp"
+    /bin/rmdir "$TMP" 2>/dev/null || :
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+"$RUNTIME" -E -B "$HERE/gateway.py" "$TMP/session" --engine "$ENGINE" --data "$DATA" --parent "$$" >"$DATA/Desk.log" 2>&1 &
+PID=$!
+i=0
+while [ ! -s "$TMP/session" ]; do
+    if ! kill -0 "$PID" 2>/dev/null || [ "$i" -ge 150 ]; then
+        alert "The local bridge did not start. See $DATA/Desk.log."
+        exit 1
+    fi
+    /bin/sleep 0.1
+    i=$((i + 1))
+done
+if ! "$DESK_WINDOW" "$(/bin/cat "$TMP/session")" >>"$DATA/Desk.log" 2>&1; then
+    alert "The app window did not start. See $DATA/Desk.log."
+    exit 1
+fi

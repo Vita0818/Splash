@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ternion Desk</title>
+<style nonce="ternion">
+:root {
+    color-scheme: dark;
+    background: #121316;
+    color: #f0f2f7;
+    font: 13px -apple-system, BlinkMacSystemFont, sans-serif;
+    --canvas: #121316;
+    --panel: #1a1c21;
+    --inset: #14161a;
+    --line: #353840;
+    --ink-muted: #a9aebb;
+    --silver: #e1e6ef;
+    --focus: #b5c5df;
+    --error: #f3a0ad;
+    --digits: ui-monospace, "SF Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    background: linear-gradient(150deg, #191b20 0, var(--canvas) 245px) fixed;
+}
+main { max-width: 1240px; margin: auto; padding: 18px 22px 24px; }
+.top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 17px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--line);
+}
+.brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+}
+.brand img {
+    width: 37px;
+    height: 37px;
+    flex: none;
+    filter: drop-shadow(0 3px 7px #0007);
+}
+h1, h2, dl, dd, p { margin: 0; }
+h1, h2 { font-family: "Avenir Next", -apple-system, sans-serif; }
+h1 { font-size: 25px; font-weight: 700; letter-spacing: -.75px; }
+h2 { font-size: 15px; font-weight: 700; letter-spacing: -.15px; }
+.indicator {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    color: #cbd0da;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    background: #17191e;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 650;
+}
+.indicator::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    flex: none;
+    border-radius: 50%;
+    background: #858c9b;
+}
+.indicator[data-phase="ready"] { color: #b4e0cd; }
+.indicator[data-phase="ready"]::before { background: #84c7a7; }
+.indicator[data-phase="failed"] { color: var(--error); }
+.indicator[data-phase="failed"]::before { background: #ea8294; }
+.indicator:is([data-phase="starting"], [data-phase="loading"],
+              [data-phase="warming"], [data-phase="recovering"])::before {
+    background: #e6aa6d;
+}
+.layout {
+    display: grid;
+    grid-template-columns: minmax(320px, .88fr) minmax(0, 1.12fr);
+    gap: 15px;
+    align-items: start;
+}
+.controls { display: grid; gap: 13px; }
+.panel {
+    min-width: 0;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    box-shadow: 0 3px 14px #0002;
+}
+.panel-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px 0;
+}
+.inset { padding: 11px 14px 13px; }
+button, select, input {
+    font: inherit;
+    color: inherit;
+    background: #252830;
+    border: 1px solid #404550;
+    border-radius: 6px;
+    min-height: 33px;
+    padding: 5px 9px;
+}
+input { background: var(--inset); }
+input::placeholder { color: #a0a6b4; opacity: 1; }
+button { font-weight: 650; cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { background: #343944; }
+:is(button, select, input):disabled { opacity: .54; cursor: default; }
+:is(button, select, input, summary):focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+}
+.primary, .primary:hover:not(:disabled) {
+    color: #13151a;
+    background: var(--silver);
+    border-color: var(--silver);
+}
+.primary:hover:not(:disabled) { background: #f5f7fc; }
+.folder {
+    color: var(--ink-muted);
+    font: 11px var(--digits);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    margin: 2px 0 9px;
+}
+.model-select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 9px; }
+.actions button { min-width: 68px; }
+.fields {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px 10px;
+}
+.fields label {
+    display: grid;
+    gap: 4px;
+    color: var(--ink-muted);
+    font-size: 12px;
+    font-weight: 580;
+    min-width: 0;
+}
+.fields input, .fields select { color: #eff1f6; font-weight: 400; width: 100%; min-width: 0; }
+.address {
+    margin-top: 10px;
+    padding: 9px 10px;
+    background: var(--inset);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    min-width: 0;
+}
+.address-label { color: var(--ink-muted); font-size: 11px; }
+.address output {
+    display: block;
+    overflow-wrap: anywhere;
+    color: var(--silver);
+    font: 12px var(--digits);
+    margin-top: 4px;
+}
+.address-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.address-actions button { min-height: 29px; font-size: 12px; }
+.engine-options { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; }
+summary { cursor: pointer; font-weight: 650; color: #e5e9f1; }
+summary::marker { color: #a5adbc; }
+.engine-options .fields { margin-top: 9px; }
+.feedback {
+    color: var(--ink-muted);
+    overflow-wrap: anywhere;
+    line-height: 1.4;
+    margin-top: 9px;
+}
+.feedback[data-error="true"] { color: var(--error); }
+.monitor { overflow: hidden; }
+.monitor .panel-heading { padding-bottom: 12px; }
+.headline {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    border-block: 1px solid var(--line);
+    background: linear-gradient(135deg, #2a2d35 0%, #22252d 45%, #191c21 100%);
+}
+.headline > div { padding: 14px 15px; min-width: 0; }
+.headline > div + div { border-left: 1px solid #424752; }
+.headline dt, .monitor-rows dt { color: var(--ink-muted); }
+.headline dd {
+    margin-top: 6px;
+    font: 650 clamp(16px, 2.30vw, 24px) var(--digits);
+    letter-spacing: -.35px;
+    color: #f0f2f8;
+    white-space: nowrap;
+}
+.headline small { display: block; margin-top: 5px; color: #c1c7d3; }
+.monitor-rows { padding: 0 14px; }
+.monitor-rows > div {
+    display: grid;
+    grid-template-columns: minmax(108px, .85fr) minmax(0, 1.15fr);
+    gap: 8px;
+    align-items: baseline;
+    padding: 8px 0;
+}
+.monitor-rows > div + div { border-top: 1px solid #2e3239; }
+.monitor-rows dd {
+    color: #e8ebf3;
+    font: 12px var(--digits);
+    text-align: right;
+    overflow-wrap: anywhere;
+}
+@media (max-width: 735px) {
+    main { padding: 15px; }
+    .layout { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+<main>
+    <header class="top">
+        <div class="brand">
+            <img id="brand-icon" alt="">
+            <h1>Ternion Desk</h1>
+        </div>
+        <span id="phase" class="indicator" data-phase="idle" role="status">Idle</span>
+    </header>
+    <div class="layout">
+        <div class="controls">
+            <section class="panel" aria-labelledby="model-title">
+                <header class="panel-heading">
+                    <h2 id="model-title">Model</h2>
+                    <button id="folder" type="button">Choose Folder…</button>
+                </header>
+                <div class="inset">
+                    <p class="folder" id="root">No folder selected</p>
+                    <select class="model-select" id="model" aria-label="Model" disabled>
+                        <option>No model selected</option>
+                    </select>
+                    <p id="model-note" class="feedback" data-error="true" hidden></p>
+                    <div class="actions">
+                        <button id="stop" type="button" disabled>Stop</button>
+                        <button id="start" class="primary" type="button" disabled>Start</button>
+                    </div>
+                </div>
+            </section>
+            <section class="panel" aria-labelledby="connection-title">
+                <header class="panel-heading">
+                    <h2 id="connection-title">Connection</h2>
+                </header>
+                <form id="settings" class="inset" novalidate>
+                    <div class="fields">
+                        <label>Listen address
+                            <input id="host" type="text" spellcheck="false" value="127.0.0.1" list="addresses">
+                        </label>
+                        <label>Port
+                            <input id="port" type="number" inputmode="numeric" min="0" max="65535"
+                                   title="Use 0 for an automatic port">
+                        </label>
+                        <label>Local API key
+                            <input id="api-key" type="password" placeholder="Automatic" autocomplete="new-password">
+                        </label>
+                    </div>
+                    <datalist id="addresses">
+                        <option value="127.0.0.1" label="This Mac only"></option>
+                        <option value="0.0.0.0" label="All interfaces"></option>
+                    </datalist>
+                    <div class="address">
+                        <span class="address-label">API base URL</span>
+                        <output id="base-url">—</output>
+                        <div class="address-actions">
+                            <button id="copy-url" type="button">Copy Address</button>
+                            <button id="copy-key" type="button" disabled>Copy API Key</button>
+                        </div>
+                    </div>
+                    <details class="engine-options">
+                        <summary>Engine options</summary>
+                        <div class="fields">
+                            <label>Context length
+                                <input id="context" placeholder="Auto · e.g. 64K" spellcheck="false">
+                            </label>
+                            <label>Metal memory limit
+                                <input id="metal" placeholder="Auto · e.g. 14500M" spellcheck="false">
+                            </label>
+                            <label>Parallel requests
+                                <select id="concurrency">
+                                    <option value="">Engine default</option>
+                                    <option>1</option><option>2</option><option>3</option><option>4</option>
+                                    <option>5</option><option>6</option><option>7</option><option>8</option>
+                                </select>
+                            </label>
+                            <label>KV format
+                                <select id="kv">
+                                    <option value="">Engine default</option>
+                                    <option value="int8">int8</option><option value="bf16">bf16</option>
+                                </select>
+                            </label>
+                            <label>Expert cache
+                                <input id="experts" placeholder="Auto · e.g. 7G" spellcheck="false">
+                            </label>
+                            <label>SSD cache limit
+                                <input id="cache" placeholder="Auto · e.g. 12G" spellcheck="false">
+                            </label>
+                            <label>Idle memory release
+                                <input id="idle" placeholder="Engine default · e.g. 30m" spellcheck="false">
+                            </label>
+                        </div>
+                    </details>
+                    <div class="actions">
+                        <button id="save" type="submit">Save Settings</button>
+                    </div>
+                    <p id="notice" class="feedback" role="status" hidden></p>
+                </form>
+            </section>
+        </div>
+        <section class="panel monitor" aria-labelledby="monitor-title">
+            <header class="panel-heading"><h2 id="monitor-title">Engine monitor</h2></header>
+            <dl class="headline">
+                <div title="macOS physical footprint. The peak is sampled since launch.">
+                    <dt>Model process memory</dt>
+                    <dd id="current">—</dd>
+                    <small id="peak">Peak —</small>
+                </div>
+                <div title="Aggregate native throughput reported by Ternion">
+                    <dt>Decode throughput</dt>
+                    <dd id="speed">—</dd>
+                    <small id="prefill">Prefill —</small>
+                </div>
+            </dl>
+            <dl class="monitor-rows">
+                <div><dt>Metal current / peak</dt><dd id="metal-use">—</dd></div>
+                <div><dt>Effective context</dt><dd id="context-use">—</dd></div>
+                <div><dt>Active / transport queue</dt><dd id="queue">—</dd></div>
+                <div><dt>Completed / failed</dt><dd id="requests">—</dd></div>
+                <div><dt>Prefill / output tokens</dt><dd id="tokens">—</dd></div>
+                <div><dt>Time to first token · p50</dt><dd id="ttft">—</dd></div>
+                <div><dt>Current request</dt><dd id="activity">—</dd></div>
+                <div><dt>Weight reads</dt><dd id="weights">—</dd></div>
+                <div><dt>SSD cache used / limit</dt><dd id="disk">—</dd></div>
+                <div><dt>Expert cache used / cap</dt><dd id="experts-use">—</dd></div>
+                <div><dt>Expert slots</dt><dd id="slots">—</dd></div>
+                <div><dt>Memory pressure / thermal</dt><dd id="conditions">—</dd></div>
+            </dl>
+        </section>
+    </div>
+</main>
+<script nonce="ternion">
+'use strict';
+const element = id => document.getElementById(id);
+const token = location.pathname.split('/').pop();
+element('brand-icon').src = location.pathname + '/icon.svg';
+const fields = ['host', 'port', 'context', 'metal', 'concurrency', 'kv', 'experts', 'cache', 'idle'];
+const phases = {
+    idle: 'Idle', starting: 'Preparing files', loading: 'Loading weights',
+    warming: 'Warming up', ready: 'Ready', recovering: 'Recovering', failed: 'Engine stopped'
+};
+const integer = new Intl.NumberFormat();
+const missing = '—';
+let library = {models: [], notes: []};
+let status = {phase: 'idle'};
+let busy = false;
+let choosing = false;
+let revision = 0;
+let notice = '';
+let noticeError = false;
+let monitorError = '';
+
+function text(id, value) {
+    const node = element(id);
+    if (node.textContent !== value) node.textContent = value;
+}
+
+async function api(route, input) {
+    const headers = {'X-Ternion-Session': token};
+    const options = {headers, cache: 'no-store'};
+    if (input !== undefined) {
+        options.method = 'POST';
+        headers['Content-Type'] = 'application/json';
+        options.body = JSON.stringify(input);
+    }
+    const response = await fetch('/api/' + route, options);
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Request failed.');
+    return result;
+}
+
+function setLibrary(next) {
+    const select = element('model');
+    const previous = select.value;
+    library = next;
+    const choices = library.models.map(model =>
+        new Option(model.name + (model.ready ? '' : ' (Unavailable)'), model.id));
+    select.replaceChildren(...(choices.length ? choices : [new Option('No model selected', '')]));
+    const retained = library.models.find(model => model.id === previous);
+    const available = library.models.find(model => model.ready);
+    if (retained || available) select.value = (retained || available).id;
+}
+
+function settingsValues() {
+    return Object.fromEntries(fields.map(field => [field, element(field).value.trim()]));
+}
+
+function setSettings(values) {
+    for (const field of fields) element(field).value = values[field] ?? '';
+}
+
+function endpoint() {
+    if (status.base_url && status.phase !== 'failed') return status.base_url;
+    const settings = settingsValues();
+    if (!/^\d{1,5}$/.test(settings.port) || Number(settings.port) < 1 || Number(settings.port) > 65535) return '';
+    const host = ['0.0.0.0', 'localhost'].includes(settings.host) ? '127.0.0.1' : settings.host;
+    if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) || host.split('.').some(value => Number(value) > 255)) return '';
+    return 'http://' + host + ':' + Number(settings.port) + '/v1';
+}
+
+function count(value) {
+    return Number.isFinite(value) ? integer.format(value) : missing;
+}
+
+function bytes(value) {
+    if (!Number.isFinite(value)) return missing;
+    if (value === 0) return '0 B';
+    if (value < 1e6) return (value / 1e3).toFixed(1) + ' KB';
+    if (value < 1e9) return (value / 1e6).toFixed(1) + ' MB';
+    return (value / 1e9).toFixed(2) + ' GB';
+}
+
+function rate(value) {
+    return Number.isFinite(value) && value > 0 ? value.toFixed(1) + ' tok/s' : missing;
+}
+
+function millis(value) {
+    if (!Number.isFinite(value)) return missing;
+    return value < 1000 ? Math.round(value) + ' ms' : (value / 1000).toFixed(2) + ' s';
+}
+
+function pair(left, right) {
+    return left === missing && right === missing ? missing : left + ' / ' + right;
+}
+
+function activity(value) {
+    if (!value?.phase) return missing;
+    if (value.phase === 'prefill') {
+        return 'Prefill ' + pair(count(value.prompt_processed), count(value.prompt_tokens));
+    }
+    if (value.phase === 'decode') return 'Decode · ' + count(value.generated_tokens) + ' tokens';
+    return value.phase.replaceAll('_', ' ');
+}
+
+function render() {
+    const select = element('model');
+    const selected = library.models.find(model => model.id === select.value);
+    const running = status.phase !== 'idle' && status.phase !== 'failed';
+    const locked = busy || choosing;
+    text('root', library.root || 'No folder selected');
+    element('root').title = library.root || '';
+    select.disabled = locked || running || !library.models.length;
+    element('folder').disabled = locked || running;
+    element('start').disabled = locked || running || !selected?.ready;
+    element('stop').disabled = locked || status.phase === 'idle';
+    element('api-key').disabled = locked || running;
+    element('save').disabled = locked || running;
+    for (const field of fields) element(field).disabled = locked || running;
+    const base = endpoint();
+    text('base-url', base || (element('port').value === '0' ? 'Assigned when the model starts' : missing));
+    element('copy-url').disabled = locked || !base;
+    element('copy-key').disabled = locked || status.phase !== 'ready';
+
+    text('phase', phases[status.phase] || status.phase);
+    element('phase').dataset.phase = status.phase;
+    text('current', bytes(status.current));
+    text('peak', 'Peak ' + bytes(status.peak));
+    text('speed', rate(status.speed));
+    text('prefill', 'Prefill ' + rate(status.prefill_speed));
+    text('metal-use', pair(bytes(status.metal_current), bytes(status.metal_peak)));
+    text('context-use', Number.isFinite(status.context) ? count(status.context) + ' tokens' : missing);
+    text('queue', pair(count(status.active), count(status.pending)));
+    text('requests', pair(count(status.completed), count(status.failed)));
+    text('tokens', pair(count(status.prefill_tokens), count(status.decode_tokens)));
+    text('ttft', millis(status.ttft_ms));
+    text('activity', activity(status.activity));
+    text('weights', bytes(status.weights_read));
+    text('disk', pair(bytes(status.disk_cache), bytes(status.disk_limit)));
+    text('experts-use', pair(bytes(status.expert_bytes), bytes(status.expert_cap)));
+    text('slots', count(status.expert_slots));
+    text('conditions', pair(status.pressure || missing, status.thermal || missing));
+
+    const note = selected?.note || (!library.models.length && library.notes[0]) || '';
+    text('model-note', note);
+    element('model-note').hidden = !note;
+    const feedback = notice || status.error || monitorError;
+    text('notice', feedback);
+    element('notice').hidden = !feedback;
+    element('notice').dataset.error = String(notice ? noticeError : Boolean(status.error || monitorError));
+}
+
+async function action(work) {
+    if (busy) return;
+    busy = true;
+    revision++;
+    notice = '';
+    noticeError = false;
+    render();
+    try {
+        await work();
+    } catch (error) {
+        notice = error.message;
+        noticeError = true;
+    } finally {
+        busy = false;
+        render();
+    }
+}
+
+async function poll() {
+    const at = revision;
+    try {
+        if (!busy) {
+            const next = await api('status');
+            if (!busy && at === revision) {
+                status = next;
+                monitorError = '';
+                render();
+            }
+        }
+    } catch (error) {
+        if (!busy && at === revision) {
+            monitorError = error.message;
+            render();
+        }
+    } finally {
+        setTimeout(poll, 1000);
+    }
+}
+
+element('folder').onclick = () => {
+    choosing = true;
+    render();
+    try {
+        window.webkit.messageHandlers.chooseFolder.postMessage('');
+    } catch (error) {
+        choosing = false;
+        notice = error.message;
+        noticeError = true;
+        render();
+    }
+};
+
+window.receiveModelFolder = folder => {
+    choosing = false;
+    if (folder) {
+        action(async () => {
+            setLibrary(await api('folder', {path: folder}));
+            status = await api('status');
+        });
+    } else {
+        render();
+    }
+};
+
+function copy(value, name) {
+    window.webkit.messageHandlers.copyText.postMessage(value);
+    notice = name + ' copied.';
+}
+
+element('model').onchange = render;
+for (const name of ['host', 'port']) element(name).oninput = render;
+element('settings').onsubmit = event => {
+    event.preventDefault();
+    action(async () => {
+        setSettings(await api('settings', settingsValues()));
+        notice = 'Settings saved.';
+    });
+};
+element('copy-url').onclick = () => action(() => copy(endpoint(), 'Address'));
+element('copy-key').onclick = () => action(async () => copy((await api('connection')).api_key, 'API key'));
+element('start').onclick = () => action(async () => {
+    status = await api('run', {id: element('model').value, settings: settingsValues(),
+                               api_key: element('api-key').value.trim()});
+});
+element('stop').onclick = () => action(async () => {
+    status = await api('stop', {});
+});
+action(async () => {
+    const [settings, previous] = await Promise.all([api('settings'), api('library')]);
+    setSettings(settings);
+    setLibrary(previous.root ? await api('folder', {path: previous.root}) : previous);
+}).finally(poll);
+</script>
+</body>
+</html>
