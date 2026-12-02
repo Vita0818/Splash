@@ -124,6 +124,8 @@ struct StreamedBlocks final {
   std::vector<std::function<void()>> checks;
 };
 
+enum class ExpertProfile { Standard, FlashNext, Inkling };
+
 struct ExpertStoreOptions final {
   // Every byte the store allocates at its cap: its staging and tables
   // (ExpertStore::fixedBytes), and in the rest the chunks' slots, which hold
@@ -152,6 +154,7 @@ struct ExpertStoreOptions final {
   // size needs larger ones to fit the expert kernels' table
   // (streamedExpertChunkLayout).
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
+  ExpertProfile profile = ExpertProfile::Standard;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
@@ -234,7 +237,9 @@ public:
   // floorBytes), which the constructor refuses a byte less than: its fixed
   // bytes, a block's experts of each streamed size and every expert of a
   // size of one block.
-  [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape);
+  [[nodiscard]] static uint64_t minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape,
+                                             ExpertProfile profile = ExpertProfile::Standard);
+  [[nodiscard]] ops::MoeCacheRouting flashNextRouting() const noexcept;
 
 private:
   struct Impl;

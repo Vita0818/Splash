@@ -31,6 +31,7 @@ class KvHistoryStream;
 class QwenStateStorage;
 class SsdReaders;
 class VisionLoader;
+enum class ExpertProfile;
 
 using TargetWeights =
     std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, Inkling2LoopWeights>;
@@ -175,7 +176,8 @@ void requireCompatibleModel(const LoadedModel &model);
                                                              const ModelDescriptor &descriptor);
 // The vision role written by `loader`; empty weights for a model without
 // vision (no loader).
-[[nodiscard]] bool inklingVisionOnDemand(const ModelDescriptor &descriptor) noexcept;
+[[nodiscard]] ExpertProfile expertProfileFor(const ModelDescriptor &descriptor, uint32_t appleGpuFamily) noexcept;
+[[nodiscard]] bool visionOnDemand(const ModelDescriptor &descriptor) noexcept;
 
 [[nodiscard]] VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
                                                    const VisionLoader *loader);

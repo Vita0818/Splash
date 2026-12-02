@@ -41,10 +41,21 @@ std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root
   return std::make_unique<VisionLoader>(root / "vision", descriptor.visionSource, descriptor.vision);
 }
 
-bool inklingVisionOnDemand(const ModelDescriptor &descriptor) noexcept {
+ExpertProfile expertProfileFor(const ModelDescriptor &descriptor, uint32_t appleGpuFamily) noexcept {
+  if (std::holds_alternative<Inkling2LoopLayout>(descriptor.target)) return ExpertProfile::Inkling;
+  if (appleGpuFamily >= 10 && descriptor.targetSource == TargetSource::Gguf &&
+      std::holds_alternative<Qwen4ExpLayout>(descriptor.target))
+    return ExpertProfile::FlashNext;
+  return ExpertProfile::Standard;
+}
+
+bool visionOnDemand(const ModelDescriptor &descriptor) noexcept {
+  if (!descriptor.hasVision()) return false;
+  if (!std::holds_alternative<Inkling2LoopLayout>(descriptor.target) &&
+      !(descriptor.targetSource == TargetSource::Gguf && std::holds_alternative<Qwen4ExpLayout>(descriptor.target)))
+    return false;
   const char *value = std::getenv("SPLASH_LAZY_VISION");
-  return value && std::string_view(value) == "1" && descriptor.hasVision() &&
-         descriptor.vision.tower == ops::VisionTower::Inkling;
+  return !value || std::string_view(value) == "1";
 }
 
 VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
@@ -101,7 +112,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
   const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
-                                   .readers = options.readers};
+                                   .readers = options.readers,
+                                   .profile = expertProfileFor(descriptor, backend.capabilities().appleGpuFamily)};
   return std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
@@ -155,7 +167,7 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   // the vision tower's and the draft's here, the target's by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
   DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
-  if (vision && inklingVisionOnDemand(descriptor)) {
+  if (vision && visionOnDemand(descriptor)) {
     // Validate the tower and create stable views before the language
     // weights take up memory, then give back the tower's buffers.
     result.visionImages = std::make_shared<WeightImages>(backend, images.contentIdentity());

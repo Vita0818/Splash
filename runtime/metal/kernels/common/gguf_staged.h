@@ -1,6 +1,56 @@
 #pragma once
 #include "metal/kernels/common/quant_formats.h"
 
+// Address the payload and its scale independently to preserve the tile's
+// existing prefetch schedule and dequantization.
+template <class F> struct GgufTileWeights {
+  device uchar *w0, *w1, *meta;
+
+  GgufTileWeights(device uchar *p0, device uchar *p1, device uchar *m, uint groups, uint column) {
+    const uint tile = column / QUANT_TILE_ROWS, row = column % QUANT_TILE_ROWS;
+    w0 = p0 + (ulong(tile) * groups * QUANT_TILE_ROWS + row) * F::P0;
+    w1 = p1 + (ulong(tile) * groups * QUANT_TILE_ROWS + row) * F::P1;
+    meta = m + (ulong(tile) * (groups / F::MetaGroups) * QUANT_TILE_ROWS + row) * F::MetaBytes;
+  }
+
+  typename F::Payload load(ulong group, uint column = 0) const {
+    const ulong index = group * QUANT_TILE_ROWS + column;
+    return F::load(w0 + index * F::P0, w1 + index * F::P1);
+  }
+
+  typename F::Meta loadMeta(ulong unit, uint column = 0) const {
+    return F::loadMeta(meta + (unit * QUANT_TILE_ROWS + column) * F::MetaBytes);
+  }
+};
+
+using FmtNativeQ20 = FmtTwoBit<GGUF_FMT_Q20, true>;
+
+template <> struct GgufTileWeights<FmtNativeQ20> {
+  device uchar *rows;
+  ulong rowBytes;
+
+  GgufTileWeights(device uchar *p0, device uchar *, device uchar *, uint groups, uint column)
+      : rows(p0 + ulong(column) * (groups / 2) * 18), rowBytes(ulong(groups / 2) * 18) {}
+
+  FmtNativeQ20::Payload load(ulong group, uint column = 0) const {
+    const device ushort *codes = reinterpret_cast<const device ushort *>(
+        block(group / 2, column) + 2 + (group % 2) * 8);
+    const uint a = codes[0], b = codes[1], c = codes[2], d = codes[3];
+    // Match quant_slot: each pair joins the same four positions in the
+    // two halves of this 32-element group.
+    return {uint2((a & 0xffu) | ((c & 0xffu) << 8) | ((a & 0xff00u) << 8) | ((c & 0xff00u) << 16),
+                  (b & 0xffu) | ((d & 0xffu) << 8) | ((b & 0xff00u) << 8) | ((d & 0xff00u) << 16))};
+  }
+
+  FmtNativeQ20::Meta loadMeta(ulong unit, uint column = 0) const {
+    return FmtNativeQ20::loadMeta(block(unit, column));
+  }
+
+  device uchar *block(ulong unit, uint column) const {
+    return rows + ulong(column) * rowBytes + unit * 18;
+  }
+};
+
 // The GGUF tiles' dequantization (kernels/shared/gguf_linear.metal and kernels/shared/moe_gguf.metal, through
 // kernels/common/gguf_staged_tile.h and kernels/common/gguf_column_tile.h), shared with the dequantization test.
 // Includers set `#pragma clang fp reassociate(off)` first, so the source order of float operations holds here.

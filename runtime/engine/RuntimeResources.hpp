@@ -62,6 +62,7 @@ struct RuntimeCacheIdentity {
   // The target model's manifest.
   std::string targetModelSha256;
   ops::MoeCacheRouting inklingCacheRouting{};
+  ops::MoeCacheRouting flashNextCacheRouting{};
 };
 
 [[nodiscard]] RuntimeCacheIdentity

@@ -584,6 +584,9 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (identity.inklingCacheRouting.missPenalty > 0.0f)
     canonical << "inkling-route-cache " << std::bit_cast<uint32_t>(identity.inklingCacheRouting.missPenalty)
               << ' ' << identity.inklingCacheRouting.protectedRanks << '\n';
+  if (identity.flashNextCacheRouting.missPenalty > 0.0f)
+    canonical << "flash-next-route-cache " << std::bit_cast<uint32_t>(identity.flashNextCacheRouting.missPenalty)
+              << ' ' << identity.flashNextCacheRouting.protectedRanks << '\n';
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -903,7 +906,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // planned.
     streamable = model::streamableWeights(
         config.modelRoot, config.model,
-        {.streamExperts = true, .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off});
+        {.streamExperts = true, .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off},
+        device.appleGpuFamily);
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -1143,6 +1147,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (const auto *inkling = std::get_if<model::Inkling2LoopWeights>(&loaded.target);
         inkling && loaded.expertStore() && ops::inklingCacheRouting().enabled(inkling->layout.expertsPerToken))
       cacheIdentity.inklingCacheRouting = ops::inklingCacheRouting();
+    if (const auto *store = loaded.expertStore()) cacheIdentity.flashNextCacheRouting = store->flashNextRouting();
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
                                 error.what(),

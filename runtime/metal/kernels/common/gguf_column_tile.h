@@ -25,16 +25,11 @@ template <class F, ushort Rows>
 inline void column_dot(device const bfloat *x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                        device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                        thread float (&sums)[Rows]) {
-  const uint groups = input_size / 32, units = groups / F::MetaGroups;
-  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
-  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
-  device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
-  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  const GgufTileWeights<F> weights(w0, w1, meta, input_size / 32, column);
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
-  typename F::Payload w =
-      F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
-  typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+  typename F::Payload w = weights.load(g_begin);
+  typename F::Meta m = weights.loadMeta(g_begin / F::MetaGroups);
   for (uint g = g_begin; g < g_end; ++g) {
     half4 v[8];   // v[i]: elements 4i..4i+3 of the group
     dequant32_chunks<F>(w, m, ushort(g % F::MetaGroups), tl,
@@ -43,9 +38,9 @@ inline void column_dot(device const bfloat *x, uint rows, uint input_size, devic
                           v[4 + c] = hi;
                         });
     if (g + 1 < g_end) {
-      w = F::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
+      w = weights.load(g + 1);
       if ((g + 1) / F::MetaGroups != g / F::MetaGroups)
-        m = F::loadMeta(tmeta + ulong((g + 1) / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+        m = weights.loadMeta((g + 1) / F::MetaGroups);
     }
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {

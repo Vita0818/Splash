@@ -153,6 +153,8 @@ inline uint32_t moe_end_tile(Count count, uint32_t tiles) {
 // A slot-table entry (ops::BlockMoeWeights::slotTable) of an expert no slot
 // holds, which only the grouping reads.
 #define MOE_SLOT_ABSENT 0x80000000u
+// Routed experts whose slots hold row-major GGUF Q2_0 blocks.
+#define MOE_NATIVE_Q2_0 0xFFFFFFFDu
 
 struct MoeGatherParams {
   uint32_t input_size;

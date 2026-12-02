@@ -13,14 +13,19 @@ constant uint kMoeFormat0 [[function_constant(0)]];
 constant uint kMoeFormat1 [[function_constant(1)]];
 constant uint kMoeFormat2 [[function_constant(2)]];
 constant uint kMoeFormat3 [[function_constant(3)]];
+template <class Body> void moe_format(uint format, Body body) {
+  if (format == MOE_NATIVE_Q2_0) return body(FmtNativeQ20{});
+  quant_format_switch(format, body);
+}
+
 template <uint Count> struct moe_formats {
   template <class Body> void operator()(uint format, Body body) const {
     if constexpr (Count > 3)
-      if (kMoeFormat3 != kMoeFormat2 && format == kMoeFormat3) return quant_format_switch(kMoeFormat3, body);
+      if (kMoeFormat3 != kMoeFormat2 && format == kMoeFormat3) return moe_format(kMoeFormat3, body);
     if constexpr (Count > 2)
-      if (kMoeFormat2 != kMoeFormat1 && format == kMoeFormat2) return quant_format_switch(kMoeFormat2, body);
-    if (kMoeFormat1 != kMoeFormat0 && format == kMoeFormat1) return quant_format_switch(kMoeFormat1, body);
-    quant_format_switch(kMoeFormat0, body);
+      if (kMoeFormat2 != kMoeFormat1 && format == kMoeFormat2) return moe_format(kMoeFormat2, body);
+    if (kMoeFormat1 != kMoeFormat0 && format == kMoeFormat1) return moe_format(kMoeFormat1, body);
+    moe_format(kMoeFormat0, body);
   }
 };
 

@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace splash::model {
@@ -32,6 +33,10 @@ struct ExpertStoreStats final {
   uint64_t regrows = 0;
   uint64_t splitPrefillLoads = 0;
   uint64_t splitPrefillDownBytes = 0;
+  std::string_view tunedArchitecture;
+  bool nativeQ2 = false;
+  bool demandFirst = false;
+  bool splitPrefill = false;
   // The bytes releaseAboveFloor() would give back next and growTowardCap()
   // would take: zero at the floor and at the cap, while released and after
   // a failed load.

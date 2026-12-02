@@ -96,11 +96,7 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
   auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
   constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> operation;
-  const uint groups = input_size / 32, units = groups / F::MetaGroups;
-  const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
-  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
-  device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
-  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  const GgufTileWeights<F> weights(w0, w1, meta, input_size / 32, output_origin);
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
   auto b0 = bt0.slice<KS, Cols>(0, 0), b1 = bt1.slice<KS, Cols>(0, 0);
@@ -111,8 +107,8 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
     const uint item = thread_index + it * Threads; const bool live = item < Items;
     const uint col = live ? item % Cols : 0, gi = live ? item / Cols : 0;
     const ulong g = ulong(step_first) * GPS + gi;
-    if (live && step_begin < step_end) packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
-    hdr[it] = F::loadMeta(tmeta + (ulong(g / F::MetaGroups) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+    if (live && step_begin < step_end) packed[it] = weights.load(g, col);
+    hdr[it] = weights.loadMeta(g / F::MetaGroups, col);
   }
   // One step: dequantize `step` into stage `buffer`, load `next`'s payload and meta unit when there is a next step
   // (`more`), and run the step's matmul.
@@ -131,10 +127,10 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
       for (ushort it = 0; it < IPT; ++it) {
         const uint item = thread_index + it * Threads; if (item >= Items) break;
         const uint col = item % Cols, gi = item / Cols; const ulong g = ulong(next) * GPS + gi;
-        packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+        packed[it] = weights.load(g, col);
         const uint unit = uint(g / F::MetaGroups);
         if (unit != (step * GPS + gi) / F::MetaGroups)
-          hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+          hdr[it] = weights.loadMeta(unit, col);
       }
     }
     if (matmuls) {

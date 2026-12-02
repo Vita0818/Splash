@@ -35,9 +35,11 @@ struct MoeCacheRouting final {
   }
 };
 
-// Inkling defaults to exact routing. This opt-in policy applies to decode
-// of streamed experts only, and never changes the weight of a chosen route.
+// These policies apply to decode with streamed experts only. A penalty of
+// zero selects the exact route. The selected experts retain their logits
+// or sigmoids from before the penalty.
 [[nodiscard]] const MoeCacheRouting &inklingCacheRouting() noexcept;
+[[nodiscard]] const MoeCacheRouting &flashNextCacheRouting() noexcept;
 
 // The routings the MoE kernels compile (kernels/shared/moe.metal,
 // kernels/shared/moe_gguf.metal):
@@ -184,7 +186,8 @@ public:
   // format without plane1 has its meta view in plane1's entry.
   [[nodiscard]] static ExpertChunks of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots,
                                        uint32_t chunkSlots, uint32_t slots, const QuantizedSegment &gate,
-                                       const QuantizedSegment &up, const QuantizedSegment &down);
+                                       const QuantizedSegment &up, const QuantizedSegment &down,
+                                       bool nativeQ2 = false);
 
   // The live chunks' views, MOE_EXPERT_CHUNK_ADDRESSES per chunk in the
   // expert kernels' order; null for a default value.
@@ -194,6 +197,7 @@ public:
   }
   [[nodiscard]] uint32_t floorSlots() const noexcept { return floorSlots_; }
   [[nodiscard]] uint32_t chunkSlots() const noexcept { return chunkSlots_; }
+  [[nodiscard]] bool nativeQ2() const noexcept { return nativeQ2_; }
   [[nodiscard]] bool empty() const noexcept { return !live_; }
   // Every chunk, and the first of them that are live, all of them until
   // keep() keeps fewer.
@@ -234,6 +238,7 @@ private:
   uint32_t floorSlots_ = 0;
   uint32_t chunkSlots_ = 0;
   uint32_t slots_ = 0;
+  bool nativeQ2_ = false;
   std::array<Routed, 3> routed_{}; // gate, up, down
 };
 
@@ -277,6 +282,7 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
   metal::MetalBuffer selectionBias = {};
+  MoeCacheRouting flashNextRouting = {};
 };
 
 // The one chunk of a block whose routed segments hold all its `slots`
@@ -556,7 +562,8 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile, const metal::MetalBuffer &slotTable = {});
+                        MoeShape shape, FloatTile routerTile, const metal::MetalBuffer &slotTable = {},
+                        MoeCacheRouting flashNextRouting = {});
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s

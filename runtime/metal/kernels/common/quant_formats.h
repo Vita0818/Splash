@@ -548,7 +548,7 @@ typedef FmtFloat16<GGUF_FMT_BF16, bfloat> FmtBF16;
 typedef FmtFloat16<GGUF_FMT_F16, half> FmtF16;
 // PQ2_0 (GGUF tensor type 142) and Q2_0 (type 42): plane0 2-bit codes as Q2_K's; meta the
 // half d of the native block, four groups (PQ2_0's 128 elements) or two (Q2_0's 64). value = d * (q - 1).
-template <uint F> struct FmtTwoBit {
+template <uint F, bool NativeRows = false> struct FmtTwoBit {
   QUANT_FORMAT(F, QuantLinear, 1, 32 * MetaGroups, false);
   struct Payload { uint2 a; }; typedef uint Chunk; typedef ushort Meta;
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint2 *)p0)}; }

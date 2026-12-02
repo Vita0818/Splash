@@ -207,6 +207,13 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
         .field("slots", experts->slots)
         .field("experts", experts->experts)
         .field("resident", experts->resident);
+    if (!experts->tunedArchitecture.empty())
+      w.object("tuning", [&] {
+        w.field("architecture", experts->tunedArchitecture)
+            .field("native_q2_0", experts->nativeQ2)
+            .field("decode_demand_first", experts->demandFirst)
+            .field("prefill_projection_overlap", experts->splitPrefill);
+      });
     if (experts->splitPrefillLoads)
       w.field("split_prefill_loads", experts->splitPrefillLoads)
           .field("split_prefill_down_bytes", experts->splitPrefillDownBytes);
@@ -438,6 +445,10 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
       writeRopeScaling(w, cacheIdentity.ropeScaling);
       if (const auto policy = cacheIdentity.inklingCacheRouting; policy.missPenalty > 0.0f)
         w.object("inkling_cache_routing", [&] {
+          w.field("miss_logit_penalty", policy.missPenalty).field("protected_ranks", policy.protectedRanks);
+        });
+      if (const auto policy = cacheIdentity.flashNextCacheRouting; policy.missPenalty > 0.0f)
+        w.object("flash_next_cache_routing", [&] {
           w.field("miss_logit_penalty", policy.missPenalty).field("protected_ranks", policy.protectedRanks);
         });
     });

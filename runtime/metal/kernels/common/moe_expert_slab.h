@@ -90,8 +90,12 @@ inline MoeGgufSegment moe_gguf_segment(uint expert, uint experts, uint input_siz
     return moe_gguf_planes(f, shared_format, shared_w0, shared_w1, shared_meta, ulong(slice) * output_size,
                            input_size / 32);
   }
-  constant QuantFormat &f = kQuantFormats[routed_format];
   const MoeExpertChunk c = moe_expert_chunk(chunks, floor_slots, chunk_slots, slots[expert], projection);
+  if (routed_format == MOE_NATIVE_Q2_0) {
+    const ulong rowBytes = quant_stored_row_bytes(GGUF_FMT_Q20, input_size);
+    return {c.w0 + ulong(c.local) * output_size * rowBytes, c.w1, c.meta, routed_format};
+  }
+  constant QuantFormat &f = kQuantFormats[routed_format];
   return moe_gguf_planes(f, routed_format, c.w0, c.w1, c.meta, ulong(c.local) * output_size, input_size / 32);
 }
 

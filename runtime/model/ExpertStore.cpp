@@ -60,20 +60,9 @@ constexpr uint64_t kLongChunkRoutes = 3;
 // route their lanes' verify rows (ops::MoeBuffers::lanes).
 enum class LoadUse : size_t { Prefill, Decode };
 
-bool demandReadsFirst() noexcept {
-  static const bool enabled = [] {
-    const char *value = std::getenv("SPLASH_EXPERT_DEMAND_FIRST");
-    return value && std::string_view(value) == "1";
-  }();
-  return enabled;
-}
-
-bool splitPrefillEnabled() noexcept {
-  static const bool enabled = [] {
-    const char *value = std::getenv("SPLASH_PREFILL_EXPERT_OVERLAP");
-    return value && std::string_view(value) == "1";
-  }();
-  return enabled;
+bool expertOption(const char *name, bool automatic) noexcept {
+  if (const char *value = std::getenv(name)) return std::string_view(value) == "1";
+  return automatic;
 }
 
 // One projection of an expert of some size: rows x columns in format, its
@@ -105,7 +94,7 @@ struct ProjectionLayout final {
 };
 using ExpertLayout = std::array<ProjectionLayout, 3>; // gate, up, down
 
-ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape shape) {
+ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape shape, bool nativeQ2) {
   const uint64_t intermediate = shape.expertIntermediateSize, hidden = shape.hiddenSize;
   const std::array<uint64_t, 3> rows{intermediate, intermediate, hidden}, columns{hidden, hidden, intermediate};
   ExpertLayout layout;
@@ -114,8 +103,10 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
     if (repack.format >= GGUF_FMT_COUNT || repack.rows != shape.experts * rows[z] || repack.columns != columns[z])
       throw std::invalid_argument("streamed experts do not match the MoE shape");
     const QuantFormat &format = kQuantFormats[repack.format];
-    const GgufPlaneBytes planes = ggufPlaneBytes(format, rows[z], columns[z]);
-    layout[z] = {repack.format, rows[z], columns[z], ggufRowBytes(format, columns[z]),
+    const uint64_t rowBytes = ggufRowBytes(format, columns[z]);
+    const GgufPlaneBytes planes = nativeQ2 ? GgufPlaneBytes{rows[z] * rowBytes, 0, 0}
+                                          : ggufPlaneBytes(format, rows[z], columns[z]);
+    layout[z] = {repack.format, rows[z], columns[z], rowBytes,
                  {planes.plane0, planes.plane1, planes.meta}, {}};
     if (const auto stored = storedPlanes(repack))
       for (size_t p = 0; p < 3; ++p) layout[z].stored[p] = (*stored)[p].rowBytes;
@@ -165,16 +156,34 @@ struct Geometry final {
   std::vector<uint32_t> blocks;
   std::array<uint64_t, 3> placeBytes{};
   uint32_t sourcePlanes = 1;
+  ExpertProfile profile = ExpertProfile::Standard;
+  bool nativeQ2 = false;
+  bool demandFirst = false;
+  bool splitPrefill = false;
+  bool predictBiased = false;
 
   // A layout of several blocks streams; one of one block holds every expert.
   [[nodiscard]] bool streams(uint32_t layout) const noexcept { return blocks[layout] > 1; }
 };
 
-Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
+Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape,
+                    ExpertProfile profile = ExpertProfile::Standard) {
   if (!shape.valid() || streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
   Geometry g;
+  // Flash-Next's E2 route and expert layout were verified on GGUF Q2_0.
+  // A mixed tensor layout uses the ordinary kernels and routing.
+  if (profile == ExpertProfile::FlashNext && !std::ranges::all_of(streamed.blocks, [](const auto &block) {
+        return std::ranges::all_of(block.projections, [](const gguf::Repack &projection) {
+          return projection.format == GGUF_FMT_Q20 && !storedPlanes(projection);
+        });
+      })) profile = ExpertProfile::Standard;
+  g.profile = profile;
+  g.nativeQ2 = profile == ExpertProfile::FlashNext && expertOption("SPLASH_Q2_NATIVE_EXPERTS", true);
+  g.demandFirst = expertOption("SPLASH_EXPERT_DEMAND_FIRST", profile != ExpertProfile::Standard);
+  g.splitPrefill = expertOption("SPLASH_PREFILL_EXPERT_OVERLAP", profile == ExpertProfile::Inkling);
+  g.predictBiased = profile == ExpertProfile::FlashNext && expertOption("SPLASH_PREDICT_BIAS", true);
   for (const gguf::StreamedExperts &experts : streamed.blocks) {
-    const ExpertLayout layout = expertLayout(experts, shape);
+    const ExpertLayout layout = expertLayout(experts, shape, g.nativeQ2);
     const auto found = std::ranges::find(g.layouts, layout);
     const uint32_t index = static_cast<uint32_t>(found - g.layouts.begin());
     if (found == g.layouts.end()) {
@@ -232,6 +241,7 @@ struct ExpertStore::Impl {
   struct Run final {
     const WeightSource *file = nullptr;
     uint64_t at = 0, offset = 0, bytes = 0, inPage = 0;
+    uint32_t destinationSlot = kNoSlot;
   };
   // `count` consecutive experts of block `block` from `expert` on, in
   // consecutive places from `place` on, and each projection's runs of them,
@@ -300,6 +310,7 @@ struct ExpertStore::Impl {
     // predict its routes.
     ops::QuantizedSegment router, scalarGate;
     metal::MetalBuffer selectionBias;
+    metal::MetalBuffer routingSlots;
   };
   // A step's tiles (ops::MoeLoadPart): the grouping's descriptors and count.
   struct PartTiles final {
@@ -367,6 +378,9 @@ struct ExpertStore::Impl {
   // pieceBytes (whole pages, or whole rows for a built run), and returns it.
   const Group &addGroup(Reads &reads, uint32_t block, uint32_t expert, uint32_t count, uint32_t place,
                         const Places &staged, uint64_t pieceBytes) const;
+  const Group &addNativeGroup(uint32_t block, uint32_t expert, uint32_t slot);
+  [[nodiscard]] uint8_t *nativeSlot(const Size &size, uint32_t projection, uint32_t slot) const;
+  void copyNative(const Size &size, uint32_t count, uint32_t first, uint32_t end) const;
   // Where expert k of `group` starts in the staging, its projection z's
   // staged plane p.
   [[nodiscard]] uint64_t expertAt(const Group &group, uint32_t k, uint32_t z, uint32_t p) const noexcept {
@@ -378,7 +392,9 @@ struct ExpertStore::Impl {
   void setSources(size_t job, const Group &group, uint32_t k) const {
     auto *at = static_cast<uint64_t *>(sources.contents()) + job * 3 * geometry.sourcePlanes;
     for (uint32_t z = 0; z < 3; ++z)
-      for (uint32_t p = 0; p < geometry.sourcePlanes; ++p) at[z * geometry.sourcePlanes + p] = expertAt(group, k, z, p);
+      for (uint32_t p = 0; p < geometry.sourcePlanes; ++p)
+        at[z * geometry.sourcePlanes + p] = group.runs[z][p].destinationSlot == kNoSlot
+                                               ? expertAt(group, k, z, p) : UINT64_MAX;
   }
   void readPiece(const Group &group, const Piece &piece) const;
   void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use, bool demandFirst, bool deferDown);
@@ -625,11 +641,53 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
   return group;
 }
 
+uint8_t *ExpertStore::Impl::nativeSlot(const Size &size, uint32_t projection, uint32_t slot) const {
+  const uint32_t chunk = size.chunkLayout.chunkOf(slot);
+  const uint32_t local = slot - size.chunkLayout.first(chunk);
+  const auto &region = size.chunks.planes()->at(chunk * MOE_EXPERT_CHUNK_ADDRESSES + projection * 3);
+  return static_cast<uint8_t *>(region.contents()) + local * size.layout[projection].planes[0];
+}
+
+const ExpertStore::Impl::Group &ExpertStore::Impl::addNativeGroup(uint32_t index, uint32_t expert, uint32_t slot) {
+  const Block &block = blocks[index];
+  const Size &size = sizes[block.size];
+  Group &group = now.groups.emplace_back(Group{index, expert, 1, 0, {}});
+  for (uint32_t z = 0; z < size.layout.size(); ++z) {
+    const ProjectionLayout &projection = size.layout[z];
+    Run &run = group.runs[z][0];
+    run.destinationSlot = slot;
+    run.bytes = projection.stagedBytes(0);
+    // Adjacent slots can share a page, so direct reads use the exact range.
+    if (const auto stored = storedRepackRows(block.experts.projections[z], uint64_t{expert} * projection.rows,
+                                             projection.rows)) {
+      run.file = stored->file;
+      run.offset = stored->offset;
+    }
+    now.pieces.push_back({static_cast<uint32_t>(now.groups.size() - 1), z, 0, 0, run.bytes});
+  }
+  return group;
+}
+
+void ExpertStore::Impl::copyNative(const Size &size, uint32_t count, uint32_t first, uint32_t end) const {
+  const auto *input = static_cast<const uint8_t *>(staging.contents());
+  const auto *slots = static_cast<const uint32_t *>(jobs.contents());
+  const auto *offsets = static_cast<const uint64_t *>(sources.contents());
+  for (uint32_t job = 0; job < count; ++job)
+    for (uint32_t z = first; z < end; ++z) {
+      const uint64_t offset = offsets[3 * job + z];
+      if (offset != UINT64_MAX)
+        std::memcpy(nativeSlot(size, z, slots[job]), input + offset, size.layout[z].planes[0]);
+    }
+}
+
 void ExpertStore::Impl::readPiece(const Group &group, const Piece &piece) const {
   const Run &run = group.runs[piece.z][piece.p];
-  const std::span<uint8_t> to{static_cast<uint8_t *>(staging.contents()) + run.at + piece.from, piece.to - piece.from};
+  const Size &size = sizes[blocks[group.block].size];
+  uint8_t *target = run.destinationSlot == kNoSlot ? static_cast<uint8_t *>(staging.contents()) + run.at
+                                                  : nativeSlot(size, piece.z, run.destinationSlot);
+  const std::span<uint8_t> to{target + piece.from, piece.to - piece.from};
   if (run.file) return run.file->readFile(run.offset + piece.from, to);
-  const ProjectionLayout &projection = sizes[blocks[group.block].size].layout[piece.z];
+  const ProjectionLayout &projection = size.layout[piece.z];
   readRepackRows(blocks[group.block].experts.projections[piece.z],
                  uint64_t{group.expert} * projection.rows + piece.from / projection.rowBytes,
                  to.size() / projection.rowBytes, to.data());
@@ -708,6 +766,11 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
       ++at;
       continue;
     }
+    if (geometry.nativeQ2 && demandFirst) {
+      const auto [expert, slot] = pending[at++];
+      addJob(addNativeGroup(index, expert, slot), 0);
+      continue;
+    }
     while (place < places.count && taken[place]) ++place;
     if (place == places.count && !reservedGroups.empty()) {
       // In a full round, reclaim an irrelevant prefetch's place only after
@@ -755,6 +818,8 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   // What the load read is the sources' as they were opened.
   if (!staged.empty())
     for (const std::function<void()> &check : checks) check();
+  if (geometry.nativeQ2)
+    copyNative(sizes[blocks[index].size], static_cast<uint32_t>(staged.size()), 0, deferDown ? kDownProjection : 3);
   std::erase_if(pending, [&](const auto &entry) { return !waiting[entry.first]; });
   auto *threadgroups = static_cast<uint32_t *>(grid.contents());
   threadgroups[0] = sizes[blocks[index].size].loadGroups;
@@ -941,10 +1006,14 @@ void ExpertStore::Impl::fill() {
       threadgroups[0] = size.loadGroups;
       threadgroups[1] = experts;
       threadgroups[2] = 3;
-      metal::CommandGraph graph;
-      ops::MoE::addExpertLoad(graph, staging, size.chunks, jobs, sources, size.load, experts,
-                              metal::IndirectGrid{grid, 0});
-      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      if (geometry.nativeQ2) {
+        copyNative(size, experts, 0, 3);
+      } else {
+        metal::CommandGraph graph;
+        ops::MoE::addExpertLoad(graph, staging, size.chunks, jobs, sources, size.load, experts,
+                                metal::IndirectGrid{grid, 0});
+        static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      }
     }
     block.resident = shape.experts;
     counters.resident += shape.experts;
@@ -1166,7 +1235,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows,
     // The read-ahead halts: its readers take no more pieces.
     if (ahead.batch) readers->halt(*ahead.batch);
     stage(index, deferDown ? places.count : roundPlaces(rows), use,
-          loadUse == LoadUse::Decode && demandReadsFirst(), deferDown);
+          loadUse == LoadUse::Decode && geometry.demandFirst, deferDown);
     // Once the round is staged, what comes next is read ahead while the GPU
     // repacks it: the load's experts still waiting, else the next block's
     // likely experts.
@@ -1214,6 +1283,7 @@ void ExpertStore::Impl::loadDown(uint32_t index) {
     const uint64_t bytes = readStagedPieces(std::span(now.pieces).subspan(downStart));
     if (jobs)
       for (const std::function<void()> &check : checks) check();
+    if (geometry.nativeQ2) copyNative(sizes[blocks[index].size], jobs, kDownProjection, 3);
     counters.uses[static_cast<size_t>(LoadUse::Prefill)].readBytes += bytes;
     counters.splitPrefillDownBytes += bytes;
     counters.splitPrefillLoads += jobs != 0;
@@ -1249,7 +1319,8 @@ void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use) {
 
 ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, ops::MoeShape shape,
                          ExpertStoreOptions options)
-    : impl_(std::make_shared<Impl>(backend, shape, geometryOf(streamed, shape), std::move(options.readers))) {
+    : impl_(std::make_shared<Impl>(backend, shape, geometryOf(streamed, shape, options.profile),
+                                   std::move(options.readers))) {
   Impl &impl = *impl_;
   const Geometry &geometry = impl.geometry;
   if (!options.memoryBytes || !impl.readers) throw std::invalid_argument("invalid expert store");
@@ -1353,8 +1424,10 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                      : backend.reserveBuffer(bytes, metal::BufferStorage::Shared, label));
       for (size_t z = 0; z < 3; ++z) {
         const std::array<uint64_t, 3> &regionBytes = size.layout[z].planes;
-        const metal::MetalBuffer meta = backend.view(buffer, regions[z][2], held * regionBytes[2]);
-        planes.push_back(backend.view(buffer, regions[z][0], held * regionBytes[0]));
+        const metal::MetalBuffer payload = backend.view(buffer, regions[z][0], held * regionBytes[0]);
+        const metal::MetalBuffer meta = regionBytes[2] ? backend.view(buffer, regions[z][2], held * regionBytes[2])
+                                                       : payload;
+        planes.push_back(payload);
         planes.push_back(regionBytes[1] ? backend.view(buffer, regions[z][1], held * regionBytes[1]) : meta);
         planes.push_back(meta);
       }
@@ -1362,7 +1435,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
       if (chunk < chunks.floorChunks) impl.counters.floorBytes += bytes;
     }
     size.chunks = ops::ExpertChunks::of(std::move(planes), chunks.floorSlots, chunks.chunkSlots, size.slots,
-                                        size.routed[0], size.routed[1], size.routed[2]);
+                                        size.routed[0], size.routed[1], size.routed[2], geometry.nativeQ2);
     size.chunks.keep(chunks.floorChunks);
     size.recycling = SlotRecycler(chunks.first(chunks.floorChunks));
     size.ownerBlock.assign(size.slots, kNoSlot);
@@ -1427,6 +1500,7 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   weights.chunks = size.chunks;
   weights.slotTable = impl.backend.view(impl.tables, uint64_t{block} * impl.shape.experts * sizeof(uint32_t),
                                         uint64_t{impl.shape.experts} * sizeof(uint32_t));
+  streamed.routingSlots = weights.slotTable;
   weights.loadSlotTable = impl.backend.view(impl.loadTables,
                                             uint64_t{block} * impl.shape.experts * sizeof(uint32_t),
                                             uint64_t{impl.shape.experts} * sizeof(uint32_t));
@@ -1435,6 +1509,13 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   // them.
   weights.stream = impl.streams(block) ? this : nullptr;
   weights.streamBlock = block;
+  weights.flashNextRouting = flashNextRouting();
+}
+
+ops::MoeCacheRouting ExpertStore::flashNextRouting() const noexcept {
+  const auto &policy = ops::flashNextCacheRouting();
+  return impl_->geometry.profile == ExpertProfile::FlashNext && policy.enabled(impl_->shape.expertsPerToken)
+             ? policy : ops::MoeCacheRouting{};
 }
 
 void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
@@ -1473,10 +1554,13 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {step.lanes, step.laneRows};
     const Impl::Block &nextWeights = impl.blocks[*predicted];
+    const auto policy = use == LoadUse::Decode && impl.geometry.predictBiased
+                            ? flashNextRouting() : ops::MoeCacheRouting{};
+    const auto slots = policy.enabled(shape.expertsPerToken) ? nextWeights.routingSlots : metal::MetalBuffer{};
     ops::MoE::addRoutes(graph, step.input, nextWeights.router, nextWeights.scalarGate, nextWeights.selectionBias,
                         impl.predictionScores,
                         impl.predictionRoutes, impl.predictionWeights, rows, shape,
-                        parts.front().plan->configuration().ggufRouterTile);
+                        parts.front().plan->configuration().ggufRouterTile, slots, policy);
   }
   // A cycle's loads keep the GPU awake: a decode step's come about every
   // millisecond and most end within one, about as long as an idle GPU takes
@@ -1496,9 +1580,10 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
         },
         timed, gpu, startAhead, round ? std::function<void()>{} : beside,
         {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
-    ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
-                            static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
-                            metal::IndirectGrid{impl.grid, 0});
+    if (!impl.geometry.nativeQ2)
+      ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
+                              static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
+                              metal::IndirectGrid{impl.grid, 0});
   }
   // A long chunk routes nearly every expert of the next block too: once the
   // GPU has repacked the last round, the next block's experts are read ahead
@@ -1511,7 +1596,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
 }
 
 bool ExpertStore::overlapsPrefill(uint32_t rows) const noexcept {
-  return splitPrefillEnabled() && impl_->longChunk(rows) && impl_->routable(rows) <= impl_->places.count;
+  return impl_->geometry.splitPrefill && impl_->longChunk(rows) && impl_->routable(rows) <= impl_->places.count;
 }
 
 void ExpertStore::addSplitPrefill(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
@@ -1536,8 +1621,9 @@ void ExpertStore::addSplitPrefill(metal::CommandGraph &graph, std::span<const op
   }, timed, metal::HostStepGpu::Idle, {}, resident,
   {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
   const auto repack = [&](uint32_t first, uint32_t count) {
-    ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load, impl.places.count,
-                            metal::IndirectGrid{impl.grid, 0}, first, count);
+    if (!impl.geometry.nativeQ2)
+      ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load, impl.places.count,
+                              metal::IndirectGrid{impl.grid, 0}, first, count);
   };
   repack(0, kDownProjection);
   graph.host([impl = impl_, block] { impl->loadDown(block); }, timed, metal::HostStepGpu::Idle, {}, gateUp,
@@ -1555,6 +1641,12 @@ ExpertStoreStats ExpertStore::stats() const {
     const std::lock_guard lock(impl_->statsMutex);
     result = impl_->published;
   }
+  const Geometry &geometry = impl_->geometry;
+  if (geometry.profile == ExpertProfile::FlashNext) result.tunedArchitecture = "qwen4exp";
+  if (geometry.profile == ExpertProfile::Inkling) result.tunedArchitecture = "inkling2_loop";
+  result.nativeQ2 = geometry.nativeQ2;
+  result.demandFirst = geometry.demandFirst;
+  result.splitPrefill = geometry.splitPrefill;
   for (size_t use = 0; use < impl_->stepTimes.size(); ++use) {
     const Impl::StepTimes &times = impl_->stepTimes[use];
     result.uses[use].pickup = times.pickup.snapshot();
@@ -1683,8 +1775,8 @@ uint64_t ExpertStore::fixedBytes(const StreamedBlocks &blocks, ops::MoeShape sha
   return fixedBytesOf(geometryOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape);
 }
 
-uint64_t ExpertStore::minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape) {
-  return minimumBytesOf(geometryOf(blocks, shape), static_cast<uint32_t>(blocks.blocks.size()), shape);
+uint64_t ExpertStore::minimumBytes(const StreamedBlocks &blocks, ops::MoeShape shape, ExpertProfile profile) {
+  return minimumBytesOf(geometryOf(blocks, shape, profile), static_cast<uint32_t>(blocks.blocks.size()), shape);
 }
 
 metal::MetalBuffer residentExpertSlots(metal::MetalBackend &backend, uint32_t experts) {

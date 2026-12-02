@@ -363,6 +363,13 @@ bool slotsHoldTheirExperts(const Model &m, const BlockMoeWeights &streamed, cons
     for (size_t p = 0; p < 3; ++p) {
       const QuantizedSegment &experts = resident[p]->routed;
       const uint64_t rows = experts.outputSize / m.shape.experts;
+      if (streamed.chunks.nativeQ2()) {
+        const uint64_t bytes = rows * rowBytes(Q20, experts.inputSize);
+        const MetalBuffer &region = chunks[uint64_t{chunk} * MOE_EXPERT_CHUNK_ADDRESSES + p * 3];
+        const auto *got = static_cast<const uint8_t *>(region.contents()) + local * bytes;
+        if (std::memcmp(got, m.routed[p].native.data() + expert * bytes, bytes)) return false;
+        continue;
+      }
       const splash::model::GgufPlaneBytes planes =
           splash::model::ggufPlaneBytes(kQuantFormats[experts.formatId], rows, experts.inputSize);
       const MetalBuffer *want[] = {&experts.plane0, &experts.plane1, &experts.meta};
@@ -377,6 +384,42 @@ bool slotsHoldTheirExperts(const Model &m, const BlockMoeWeights &streamed, cons
     }
   }
   return true;
+}
+
+void nativeQ2Experts(MetalBackend &backend, const std::filesystem::path &directory) {
+  if (backend.capabilities().appleGpuFamily < 10) return;
+  const MoeShape shape{256, 16, 4, 640};
+  const Model model = makeModel(backend, shape, Q20, true, true);
+  ExpertFile file(model, directory / "native-q2.bin");
+  Buffers buffers;
+  const auto exercise = [&](const BlockMoeWeights &weights, const StepPlan &step) {
+    freshRows(backend, buffers, shape);
+    const auto expected = runWeights(backend, model.weights, buffers, step);
+    const auto actual = runWeights(backend, weights, buffers, step);
+    require(actual == expected, "native Q2_0 MoE output differs from the repacked reference");
+    require(slotsHoldTheirExperts(model, weights, buffers, step.plan), "native Q2_0 expert bytes differ from the source");
+  };
+  auto options = storeOptions(arenaBytes(model, shape.experts + 3) + kSpareBytes, file.blocks, shape);
+  options.profile = splash::model::ExpertProfile::FlashNext;
+  ExpertStore streamed(backend, file.blocks, shape, options);
+  growToCap(streamed);
+  std::array<BlockMoeWeights, 2> blocks{model.weights, model.weights};
+  for (uint32_t block = 0; block < blocks.size(); ++block) {
+    streamed.bind(block, blocks[block]);
+    require(blocks[block].chunks.nativeQ2() && blocks[block].stream, "Flash-Next Q2_0 lost its native layout");
+    blocks[block].flashNextRouting = {};
+  }
+  exercise(blocks[0], decodeStep(shape, 1));
+  exercise(blocks[1], decodeStep(shape, 1));
+  exercise(blocks[0], prefillStep(shape, kMaximumRows));
+
+  file.blocks.blocks.resize(1);
+  ExpertStore resident(backend, file.blocks, shape, options);
+  BlockMoeWeights weights = model.weights;
+  resident.bind(0, weights);
+  require(weights.chunks.nativeQ2() && !weights.stream, "resident Q2_0 lost its native layout");
+  exercise(weights, prefillStep(shape, 27));
+  std::puts("native Q2_0: source bytes and streamed and resident MoE outputs match bitwise");
 }
 
 // A format of experts and whether an MLX checkpoint stores them (its stored planes) rather than a GGUF.
@@ -1955,6 +1998,7 @@ int main(int argc, const char *argv[]) {
       printf("%u experts, top %u, hidden %u, %u wide:\n", kFlashNextExperts.experts, kFlashNextExperts.expertsPerToken,
              kFlashNextExperts.hiddenSize, kFlashNextExperts.expertIntermediateSize);
       failures += streamedExperts(backend, kFlashNextExperts, directory.path(), {{Q20, false}});
+      nativeQ2Experts(backend, directory.path());
       if (failures) {
         std::cerr << "expert_store_test: " << failures << " failures\n";
         return 1;

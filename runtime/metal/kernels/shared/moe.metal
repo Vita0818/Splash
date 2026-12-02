@@ -48,8 +48,7 @@ moe_route_selection(device const float *scores, device const float *bias, device
   const uint row = group;
   if (row >= moe_route_rows(params))
     return;
-  // A biased selection's logits, whose sigmoids weigh its experts.
-  device const float *row_logits = Biased ? scores + ulong(row) * Slots : nullptr;
+  device const float *row_logits = scores + ulong(row) * Slots;
   if constexpr (Biased)
     row_scores[thread_index] = thread_index < params.route.experts
                                    ? splash_sigmoid(row_logits[thread_index]) + bias[thread_index]
@@ -57,7 +56,7 @@ moe_route_selection(device const float *scores, device const float *bias, device
   else
     row_scores[thread_index] =
         thread_index < params.experts
-            ? scores[ulong(row) * Slots + thread_index]
+            ? row_logits[thread_index]
             : -numeric_limits<float>::infinity();
 
   if constexpr (SharedGate) {
@@ -100,11 +99,15 @@ moe_route_selection(device const float *scores, device const float *bias, device
     const uint expert = simd_lane + 32 * slot;
     lane_scores[slot] = row_scores[expert];
     if constexpr (Cached) {
-      // Inkling ranks by sigmoid(logit) plus the checkpoint's bias.
-      // Penalize a miss in logit units before the sigmoid, for ranking only.
-      lane_cached[slot] = expert < params.route.experts && slot_table[expert] == MOE_SLOT_ABSENT
-                              ? splash_sigmoid(row_logits[expert] - miss_penalty) + bias[expert]
-                              : lane_scores[slot];
+      // Apply the penalty in logit units for selection. Inkling's
+      // checkpoint bias still enters after the sigmoid.
+      if constexpr (Biased)
+        lane_cached[slot] = expert < params.route.experts && slot_table[expert] == MOE_SLOT_ABSENT
+                                ? splash_sigmoid(row_logits[expert] - miss_penalty) + bias[expert]
+                                : lane_scores[slot];
+      else
+        lane_cached[slot] = expert < params.experts && slot_table[expert] == MOE_SLOT_ABSENT
+                                ? lane_scores[slot] - miss_penalty : lane_scores[slot];
     }
   }
   for (uint rank = 0; rank < moe_route_top_k(params); ++rank) {
@@ -130,8 +133,8 @@ moe_route_selection(device const float *scores, device const float *bias, device
       if constexpr (Cached) lane_cached[best_slot] = -numeric_limits<float>::infinity();
     }
     if (simd_lane == 0) {
-      // A biased selection's winner's sigmoid weighs it; its bias only ranked it.
-      ordered[rank] = Biased ? splash_sigmoid(row_logits[winner]) : row_best;
+      // Combine with the scores from before the selection penalty.
+      ordered[rank] = Biased ? splash_sigmoid(row_logits[winner]) : Cached ? row_logits[winner] : row_best;
       selected[row_routes + rank] = winner;
     }
   }
@@ -224,6 +227,29 @@ MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32, SPLASH_MOE_EXPERT_SLOTS, MoeRouter:
 MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, MoeRouter::Softmax, 1)
 MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_sigmoid_s2, SPLASH_MOE_EXPERT_SLOTS,
                                MoeRouter::SigmoidNormalized, 2)
+#define MOE_ROUTE_SELECT_CACHED_ENTRY(Name, Slots)                            \
+  kernel void Name(device const float *scores [[buffer(0)]],                  \
+                   device bfloat *input [[buffer(1)]],                        \
+                   device const float *shared_gate [[buffer(2)]],            \
+                   device uint *selected [[buffer(3)]],                       \
+                   device float *routing_weights [[buffer(4)]],              \
+                   device const uint *slot_table [[buffer(5)]],              \
+                   constant MoeCachedRouteParams &p [[buffer(6)]],           \
+                   uint group [[threadgroup_position_in_grid]],              \
+                   uint thread_index [[thread_index_in_threadgroup]],        \
+                   uint simd_lane [[thread_index_in_simdgroup]],              \
+                   uint simd_group [[simdgroup_index_in_threadgroup]]) {      \
+    threadgroup float row_scores[Slots];                                     \
+    threadgroup float ordered[Slots];                                        \
+    threadgroup float scalar_partials[Slots / 32];                            \
+    moe_route_selection<Slots, MoeRouter::Softmax, 1, true, true>(            \
+        scores, nullptr, input, shared_gate, selected, routing_weights,       \
+        p.model.route, group, thread_index, simd_lane, simd_group, row_scores,\
+        ordered, scalar_partials, slot_table, p.miss_penalty, p.protected_ranks); \
+  }
+MOE_ROUTE_SELECT_CACHED_ENTRY(moe_route_select_f32_cached, SPLASH_MOE_EXPERT_SLOTS)
+MOE_ROUTE_SELECT_CACHED_ENTRY(moe_route_select_f32_e512_cached, SPLASH_MOE_WIDE_EXPERT_SLOTS)
+#undef MOE_ROUTE_SELECT_CACHED_ENTRY
 #undef MOE_ROUTE_SELECT_UNGATED_ENTRY
 #undef MOE_ROUTE_SELECT_ENTRY
 #undef MOE_ROUTE_SELECT_BODY
