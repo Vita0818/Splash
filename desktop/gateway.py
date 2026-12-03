@@ -72,7 +72,11 @@ def connection_address(host):
 def launch_args(entry, row, settings, port):
     arguments = [str(entry), 'serve', '--offline', '--host', settings['host'], '--port', str(port),
             '--model', row['id'], '--model-dir', row['path'], '--draft-model', row['draft'],
-            '--language-only', '--no-webui']
+            '--no-webui']
+    if projector := row.get('mmproj'):
+        arguments.extend(('--mmproj', projector))
+    elif row['kind'] == 'gguf' or row['family'] == 'Flint':
+        arguments.append('--language-only')
     for name, (flag, _, _) in OPTIONS.items():
         if name in settings:
             arguments.extend((flag, settings[name]))

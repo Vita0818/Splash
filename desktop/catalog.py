@@ -35,6 +35,8 @@ _SF_DATALESS = 0x40000000  # Darwin's flag for a file whose data is not local.
 _SCALAR = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i', 6: 'f',
            7: '?', 10: 'Q', 11: 'q', 12: 'd'}
 _FLOAT = {0, 1, 30}
+# Projector precision preference follows the local installer's model families.
+_PROJECTOR_PRECISIONS = (30, 0, 1, 8)  # BF16, F32, F16, Q8_0
 # ggml block width and bytes, also used to reject header-only copies.
 _STORAGE = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20),
             6: (32, 22), 7: (32, 24), 8: (32, 34), 10: (256, 84),
@@ -350,9 +352,35 @@ def _distance(a, b):
     return len(a.parts) + len(b.parts) - 2 * len(common.parts)
 
 
+def _projector_info(meta, tensors):
+    if meta.get('clip.vision.projector_type') == 'inkling2v':
+        kind = 'inkling2v'
+    elif meta.get('clip.projector_type') == 'qwen3vl_merger':
+        kind = 'qwen3vl_merger'
+    else:
+        return None
+    width = meta.get('clip.vision.projection_dim')
+    types = {dtype for _, dtype, _, _ in tensors}
+    supported = _PROJECTOR_PRECISIONS if kind == 'inkling2v' else _PROJECTOR_PRECISIONS[:-1]
+    if type(width) is not int or width <= 0 or not types or not types.issubset(supported):
+        return None
+    precision = next(dtype for dtype in (8, 1, 30, 0) if dtype in types)
+    return kind, width, _PROJECTOR_PRECISIONS.index(precision)
+
+
+def _closest_projector(target, family, width, projectors):
+    kind = 'inkling2v' if family == 'Inkling-2-Mini' else 'qwen3vl_merger'
+    compatible = ((path, precision) for path, (tag, output, precision) in projectors.items()
+                  if tag == kind and output == width)
+    best = min(compatible, key=lambda item: (_distance(target.parent, item[0].parent), item[1], str(item[0])),
+               default=None)
+    return str(best[0]) if best else None
+
+
 def scan(root, engine_root):
     """Return the local models and matching draft paths needed to start them."""
     notes, rows, drafts, targets = [], [], {}, []
+    projectors = {}
     root = _absolute(root)
     engine = _absolute(engine_root) if engine_root is not None else None
     if engine is not None and engine.is_file():
@@ -415,8 +443,6 @@ def scan(root, engine_root):
                 key = (split[1], int(split[3])) if split else (name[:-5], None)
                 groups.setdefault(key, []).append(name)
         for (stem, count), names in groups.items():
-            if 'mmproj' in stem.casefold():
-                continue
             path = folder / names[0]
             try:
                 if not path.is_file():
@@ -424,6 +450,9 @@ def scan(root, engine_root):
                 meta, tensors, complete = _gguf(path)
                 arch = meta.get('general.architecture')
                 if arch == 'clip':
+                    if count is None and complete and meta.get('split.count', 1) == 1:
+                        if (projector := _projector_info(meta, tensors)) is not None:
+                            projectors[path] = projector
                     continue
                 if arch not in _ARCH:
                     error(path, f'unsupported GGUF architecture {arch!r}')
@@ -483,8 +512,13 @@ def scan(root, engine_root):
         reasons = [issue] if issue else []
         if not matching:
             reasons.append(f'No compatible local DFlash2 draft (incoai/{publisher}-DFlash2).')
+        mmproj = None
+        if kind == 'gguf' and label != 'Flint':
+            mmproj = _closest_projector(path, label, sig[1], projectors)
+            if not mmproj:
+                reasons.append('No compatible local GGUF vision projector. Starts in text-only mode.')
         row = dict(id=_id(path, kind), name=name, family=label, path=str(path), kind=kind,
-                   draft=str(matching[0]) if matching else None,
+                   draft=str(matching[0]) if matching else None, mmproj=mmproj,
                    ready=not issue and bool(matching), note=' '.join(reasons))
         rows.append(row)
     if not rows:

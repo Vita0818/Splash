@@ -6,6 +6,7 @@ import socket
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from catalog import scan
 from gateway import Desk, launch_args
@@ -104,6 +105,41 @@ def fixture(root):
 
 
 class TestIntegration(unittest.TestCase):
+    def test_gguf_uses_parent_vision_projector_by_default(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            model = root / 'Q2_0' / 'flash.gguf'
+            projector = root / 'mmproj-BF16.gguf'
+            wrong_width = model.parent / 'mmproj-wrong-family.gguf'
+            unsupported_precision = model.parent / 'mmproj-Q8_0.gguf'
+            for path in (model, projector, wrong_width, unsupported_precision):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+
+            signature = {'general.architecture': 'qwen4exp', 'qwen4exp.block_count': 48,
+                         'qwen4exp.embedding_length': 2560, 'tokenizer.ggml.tokens': 248320,
+                         'tokenizer.ggml.model': 'gpt2', 'tokenizer.ggml.pre': 'qwen35'}
+            image = {'general.architecture': 'clip', 'clip.projector_type': 'qwen3vl_merger',
+                     'clip.vision.projection_dim': 2560}
+            headers = {
+                model: (signature, [('weights', 2, (32,), 0)], True),
+                projector: (image, [('weights', 30, (1,), 0)], True),
+                wrong_width: ({**image, 'clip.vision.projection_dim': 2048}, [('weights', 30, (1,), 0)], True),
+                unsupported_precision: (image, [('weights', 8, (32,), 0)], True),
+            }
+            engine = root / 'ternion'
+            with patch('catalog._gguf', side_effect=headers.__getitem__):
+                row, = scan(root, None)['models']
+                self.assertEqual(row['mmproj'], str(projector))
+                args = launch_args(engine, {**row, 'draft': str(root / 'draft')}, {'host': '127.0.0.1'}, 62804)
+                self.assertEqual(args[args.index('--mmproj') + 1], str(projector))
+                self.assertNotIn('--language-only', args)
+
+                projector.unlink()
+                row, = scan(root, None)['models']
+                self.assertIsNone(row['mmproj'])
+                self.assertIn('text-only', row['note'])
+
     def test_catalog_launch_monitor_unload(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
