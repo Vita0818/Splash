@@ -17,7 +17,6 @@
 #import <Foundation/Foundation.h>
 
 #include <array>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -535,8 +534,6 @@ makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
 std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                      const model::CompositeStateLayout &states) {
   const kv::Layout &kv = identity.kvLayout;
-  const model::GdnStateLayout &gdn = states.target;
-  const model::DraftStateLayout &draft = states.draft;
   std::ostringstream canonical;
   canonical << "splash-persistent-cache-v" << kPersistentCacheFormat << '\n'
             << identity.modelLayoutSha256 << '\n'
@@ -557,36 +554,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
   // How a slot holds a page; nothing for the spans' order, so the caches
   // written before slots had another order stay valid.
-  canonical << KvPageTier::slotFormatToken(kv) << '\n'
-            << "gdn " << gdn.layers << ' ' << gdn.convolutionHistory << ' '
-            << gdn.convolutionChannels << ' ' << gdn.recurrentGroups << ' ' << gdn.recurrentRows
-            << ' ' << gdn.recurrentColumns
-            // A cached state stores its recurrent layers as the codes of
-            // ops::StateCodec, whatever the running format, or as that
-            // format holds them (--cached-states exact), named apart from
-            // 1.6.x's line for it; without GDN layers there are none.
-            << (!gdn.layers        ? ""
-                : gdn.cachedCodes ? " codes int8 block " + std::to_string(SPLASH_STATE_CODEC_BLOCK) + " bf16"
-                                  : " exact " + std::string(ops::formatName(gdn.format)));
-  // A family's state after the GDN layers' (Qwen3.8-Flash-Next's PLE history
-  // and QSA pending keys, model::QwenHybridLayout::gdnStateLayout).
-  if (gdn.auxiliaryBytes) canonical << " auxiliary " << gdn.auxiliaryBytes;
-  canonical << '\n'
-            << "draft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
-            << SPLASH_DRAFT_SLIDING_WINDOW << '\n'
-            << "context " << draft.contextWidth << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
-  // Without YaRN the line is left out, so the caches written before it
-  // existed stay valid. The factor takes the digits that read back as the
-  // same double, so no two factors share a namespace.
-  if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
-    canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
-              << ' ' << rope.originalContextTokens << '\n';
-  if (identity.inklingCacheRouting.missPenalty > 0.0f)
-    canonical << "inkling-route-cache " << std::bit_cast<uint32_t>(identity.inklingCacheRouting.missPenalty)
-              << ' ' << identity.inklingCacheRouting.protectedRanks << '\n';
-  if (identity.flashNextCacheRouting.missPenalty > 0.0f)
-    canonical << "flash-next-route-cache " << std::bit_cast<uint32_t>(identity.flashNextCacheRouting.missPenalty)
-              << ' ' << identity.flashNextCacheRouting.protectedRanks << '\n';
+  canonical << KvPageTier::slotFormatToken(kv) << '\n';
+  model::writeCacheStateIdentity(canonical, states, identity.ropeScaling, identity.routing);
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -1144,10 +1113,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         loaded.manifestFingerprintSha256,
         loaded.targetManifestFingerprint(), config.buildId,
         loaded.targetKvLayout(config.kvFormat), loaded.descriptor.ropeScaling);
-    if (const auto *inkling = std::get_if<model::Inkling2LoopWeights>(&loaded.target);
-        inkling && loaded.expertStore() && ops::inklingCacheRouting().enabled(inkling->layout.expertsPerToken))
-      cacheIdentity.inklingCacheRouting = ops::inklingCacheRouting();
-    if (const auto *store = loaded.expertStore()) cacheIdentity.flashNextCacheRouting = store->flashNextRouting();
+    cacheIdentity.routing = loaded.cacheRoutingIdentity();
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
                                 error.what(),

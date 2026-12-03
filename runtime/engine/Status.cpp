@@ -443,13 +443,10 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
           .field("block_tokens", kv::kPageTokens)
           .key("rope_scaling");
       writeRopeScaling(w, cacheIdentity.ropeScaling);
-      if (const auto policy = cacheIdentity.inklingCacheRouting; policy.missPenalty > 0.0f)
-        w.object("inkling_cache_routing", [&] {
-          w.field("miss_logit_penalty", policy.missPenalty).field("protected_ranks", policy.protectedRanks);
-        });
-      if (const auto policy = cacheIdentity.flashNextCacheRouting; policy.missPenalty > 0.0f)
-        w.object("flash_next_cache_routing", [&] {
-          w.field("miss_logit_penalty", policy.missPenalty).field("protected_ranks", policy.protectedRanks);
+      if (const auto &routing = cacheIdentity.routing)
+        w.object(routing->statusKey, [&] {
+          w.field("miss_logit_penalty", routing->policy.missPenalty)
+              .field("protected_ranks", routing->policy.protectedRanks);
         });
     });
     w.object("kv", [&] {

@@ -517,6 +517,21 @@ void testPersistentCacheNamespace() {
   require(name == "88a6a28cadb13dc02b99998aa48baa72" &&
               persistentCacheNamespace(identity('a', "build", kv::Format::Int8), bfloatStates) == name,
           "a dense layout's cache namespace is not the one its codes name");
+  // Names from the original router-specific encoding. Policies with different
+  // ranks or penalties must still address different persistent states.
+  RuntimeCacheIdentity routed = identity('a', "build", kv::Format::Int8);
+  routed.routing = model::CacheRoutingIdentity{"inkling_cache_routing", "inkling-route-cache", {0.75f, 2}};
+  require(persistentCacheNamespace(routed, model.stateLayout) == "3cf9212250fc992cbc64a75c2932d4a5",
+          "the Inkling routing policy changed its cache namespace");
+  routed.routing->policy.protectedRanks = 3;
+  require(persistentCacheNamespace(routed, model.stateLayout) == "bcb8e51d259a43e8ef5ad22cb4728c56",
+          "the protected ranks changed their cache namespace");
+  routed.routing = model::CacheRoutingIdentity{"flash_next_cache_routing", "flash-next-route-cache", {2.0f, 1}};
+  require(persistentCacheNamespace(routed, model.stateLayout) == "03b49cab66c91fc06448d35dab53458a",
+          "the Flash-Next routing policy changed its cache namespace");
+  routed.routing->policy.missPenalty = 1.5f;
+  require(persistentCacheNamespace(routed, model.stateLayout) == "8c888448ce870479096c9c1ac955574d",
+          "the miss penalty changed its cache namespace");
   // A QSA layout's pages hold token-major values and the index's pooled
   // keys, and its states the PLE history and the index's pending keys.
   RuntimeCacheIdentity tokenMajor = identity('a', "build", kv::Format::Int8), indexed = tokenMajor;

@@ -7,12 +7,14 @@
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
 #include "VisionLoader.hpp"
+#include "ops/MoE.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
 
 #include <array>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <string>
@@ -53,6 +55,14 @@ struct ModelLoadOptions final {
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
+};
+
+// An active cache-aware routing policy, with its public status key and the
+// tag that distinguishes the states it computed in the persistent cache.
+struct CacheRoutingIdentity final {
+  std::string_view statusKey;
+  std::string_view namespaceTag;
+  ops::MoeCacheRouting policy;
 };
 
 struct LoadedModel final {
@@ -98,6 +108,7 @@ struct LoadedModel final {
   [[nodiscard]] ExpertStore *expertStore() const noexcept {
     return std::visit([](const auto &weights) -> ExpertStore * { return weights.experts.get(); }, target);
   }
+  [[nodiscard]] std::optional<CacheRoutingIdentity> cacheRoutingIdentity() const noexcept;
   // The store a streamed table is read through, or null.
   [[nodiscard]] SparseRowStore *streamedTable() const noexcept {
     return std::visit([](const auto &weights) -> SparseRowStore * { return weights.streamedTable.get(); }, target);
@@ -109,6 +120,11 @@ struct LoadedModel final {
     }, target);
   }
 };
+
+// Append the model-dependent state layout, RoPE and routing to the cache key.
+// The text must stay stable for unchanged configurations to find their cache.
+void writeCacheStateIdentity(std::ostream &out, const CompositeStateLayout &states, const RopeScaling &rope,
+                             const std::optional<CacheRoutingIdentity> &routing);
 
 // How a decode cycle chooses its rows (--verify-rows), never past a lane's
 // retention limit: the tokens its output budget leaves, at most a verify

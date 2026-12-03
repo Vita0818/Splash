@@ -508,6 +508,28 @@ void testStatusVariants(const char *goldenPath) {
           std::string(goldenPath) + " is not the variant documents, which are now:\n" + documents);
 }
 
+void testCacheRoutingStatus() {
+  const auto memoryPlan = plan();
+  RuntimeCacheIdentity identity;
+  const auto status = [&] { return statusOf(memoryPlan, {}, {}, {}, identity); };
+  require(status().find("_cache_routing") == std::string::npos,
+          "an inactive policy wrote a status field");
+
+  identity.routing = model::CacheRoutingIdentity{"inkling_cache_routing", "inkling-route-cache", {0.75f, 2}};
+  const std::string inkling = status();
+  require(inkling.find(R"("inkling_cache_routing":{"miss_logit_penalty":0.75,"protected_ranks":2})") !=
+                  std::string::npos &&
+              inkling.find("flash_next_cache_routing") == std::string::npos,
+          "the Inkling policy changed its status fields");
+
+  identity.routing = model::CacheRoutingIdentity{"flash_next_cache_routing", "flash-next-route-cache", {2.0f, 1}};
+  const std::string flashNext = status();
+  require(flashNext.find(R"("flash_next_cache_routing":{"miss_logit_penalty":2,"protected_ranks":1})") !=
+                  std::string::npos &&
+              flashNext.find("inkling_cache_routing") == std::string::npos,
+          "the Flash-Next policy changed its status fields");
+}
+
 void testCurrentReadinessAndSimultaneousPeak() {
   const EngineMemoryPlan memoryPlan = plan();
   require(memoryPlan.breakdown().hardBudgetBytes == 23 * kGiB,
@@ -1098,6 +1120,7 @@ int main(int argc, char **argv) {
   try {
     testCleanRuntimeStatus(argv[1]);
     testStatusVariants(argv[2]);
+    testCacheRoutingStatus();
     testCurrentReadinessAndSimultaneousPeak();
     testWarmupStepsReportMeasurementTruth();
     testMemoryPressureTelemetry();

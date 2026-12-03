@@ -61,8 +61,7 @@ struct RuntimeCacheIdentity {
   model::RopeScaling ropeScaling;
   // The target model's manifest.
   std::string targetModelSha256;
-  ops::MoeCacheRouting inklingCacheRouting{};
-  ops::MoeCacheRouting flashNextCacheRouting{};
+  std::optional<model::CacheRoutingIdentity> routing;
 };
 
 [[nodiscard]] RuntimeCacheIdentity

@@ -12,7 +12,10 @@
 #include <sys/sysctl.h>
 
 #include <array>
+#include <bit>
 #include <functional>
+#include <limits>
+#include <ostream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -47,6 +50,50 @@ ExpertProfile expertProfileFor(const ModelDescriptor &descriptor, uint32_t apple
       std::holds_alternative<Qwen4ExpLayout>(descriptor.target))
     return ExpertProfile::FlashNext;
   return ExpertProfile::Standard;
+}
+
+std::optional<CacheRoutingIdentity> LoadedModel::cacheRoutingIdentity() const noexcept {
+  const ExpertStore *store = expertStore();
+  if (!store) return std::nullopt;
+  if (const auto *weights = std::get_if<Inkling2LoopWeights>(&target)) {
+    const auto &policy = ops::inklingCacheRouting();
+    if (policy.enabled(weights->layout.expertsPerToken))
+      return CacheRoutingIdentity{"inkling_cache_routing", "inkling-route-cache", policy};
+  }
+  if (const auto policy = store->flashNextRouting(); policy.missPenalty > 0.0f)
+    return CacheRoutingIdentity{"flash_next_cache_routing", "flash-next-route-cache", policy};
+  return std::nullopt;
+}
+
+void writeCacheStateIdentity(std::ostream &out, const CompositeStateLayout &states, const RopeScaling &rope,
+                             const std::optional<CacheRoutingIdentity> &routing) {
+  const GdnStateLayout &gdn = states.target;
+  const DraftStateLayout &draft = states.draft;
+  out << "gdn " << gdn.layers << ' ' << gdn.convolutionHistory << ' '
+      << gdn.convolutionChannels << ' ' << gdn.recurrentGroups << ' ' << gdn.recurrentRows << ' '
+      << gdn.recurrentColumns;
+  // Coded states share a disk format across running formats. A model without
+  // GDN layers has no recurrent state format to record.
+  if (gdn.layers) {
+    if (gdn.cachedCodes)
+      out << " codes int8 block " << SPLASH_STATE_CODEC_BLOCK << " bf16";
+    else
+      out << " exact " << ops::formatName(gdn.format);
+  }
+  if (gdn.auxiliaryBytes) out << " auxiliary " << gdn.auxiliaryBytes;
+  out << '\n'
+      << "draft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
+      << SPLASH_DRAFT_SLIDING_WINDOW << '\n'
+      << "context " << draft.contextWidth << " q4 " << SPLASH_DRAFT_CONTEXT_GROUP << '\n';
+  // Omit the default and keep enough digits to distinguish nearby factors.
+  if (rope.yarn()) {
+    const auto precision = out.precision(std::numeric_limits<double>::max_digits10);
+    out << "rope yarn " << rope.factor << ' ' << rope.originalContextTokens << '\n';
+    out.precision(precision);
+  }
+  if (routing)
+    out << routing->namespaceTag << ' ' << std::bit_cast<uint32_t>(routing->policy.missPenalty)
+        << ' ' << routing->policy.protectedRanks << '\n';
 }
 
 bool visionOnDemand(const ModelDescriptor &descriptor) noexcept {
